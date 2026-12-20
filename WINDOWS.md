@@ -46,4 +46,4 @@ Everywhere the README says `./aiguard-kit`, use `.\aiguard-kit.cmd`.
 | The browser doesn't open | Copy the `http://127.0.0.1:...` address from the terminal into your browser. |
 | `Copy report` / `--json` output | `.\aiguard-kit.cmd preflight --json > preflight.json`, then send the file. It contains no secrets. |
 
-Scheduled traffic (`.\aiguard-kit.cmd schedule install`) uses Task Scheduler. It runs while you're signed in and logs to `%USERPROFILE%\.aiguard-se-kit\trickle.log`.
+Scheduled traffic (`.\aiguard-kit.cmd schedule install`, or **Schedule…** in the console) uses Task Scheduler, one task per time of day for a timed schedule. It runs while you're signed in and logs to `%USERPROFILE%\.aiguard-se-kit\trickle.log`.

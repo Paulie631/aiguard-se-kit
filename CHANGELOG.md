@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.8.41
+- **Schedule tests for set days and times.** **Schedule…** on the Test runner tab (or `schedule install --at 08:00,13:00
+  --days mon-fri --preset <id> [--count N]`) runs a preset, an industry pack, an imported pack or a random batch at up
+  to 8 times a day. Each prompt goes to the model through the AI Guard proxy, rotating across the apps with a proxy
+  key, with replies capped at 120 tokens; tests of a model's reply are scanned instead. The dialog shows about how
+  many prompts a week that is, has **Run it once now**, and shows the last run's log line. The every-N-minutes
+  schedule is unchanged (scan only), and an installed one keeps running until you save a timed one.
+- **Amazon Nova on AWS Bedrock as a third proxy provider.** Add an AWS Bedrock provider credential in the AI Guard
+  console, pick it under **Bedrock** in Setup's Choices with a model id (default `us.amazon.nova-lite-v1:0`), and the
+  kit creates `SE-Demo: Bedrock App` with its keys. It appears wherever apps are chosen: the Test runner, Guided
+  demo's Send to the model, and schedules. Nothing is created unless you choose a credential, and the kit never
+  handles the AWS keys. Preflight reports whether the provider and a credential exist. Not yet run against a real
+  tenant: requests use the proxy's documented Converse path.
+
 ## 1.8.40
 Demo-quality fixes from the end-to-end review.
 - **Six rules no longer fire on ordinary developer work:** reading a public key (`id_rsa.pub`) or creating a key,

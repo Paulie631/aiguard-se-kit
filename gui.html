@@ -417,7 +417,7 @@ tr.feednew td{animation:feedflash 4s ease-out}
           <div class="field" id="rtagsf" style="display:none"><span class="lbl">Proxy options</span><label class="chk" title="Also scans each prompt and the model's reply with the Detection API so detector tags show (extra events in Insights)."><input type="checkbox" id="rtags" checked>Detector tags</label></div>
           <div class="field"><span class="lbl">Rounds</span><input type="number" id="rounds" min="1" max="20" value="1" style="width:70px"></div>
           <div class="field"><span class="lbl">&nbsp;</span>
-            <div class="row" style="gap:8px"><button class="primary" id="run">Run selected</button><button id="stop" disabled>Stop</button></div></div>
+            <div class="row" style="gap:8px"><button class="primary" id="run">Run selected</button><button id="stop" disabled>Stop</button><button id="schedbtn" title="Run a preset or pack on set days and times, through the model">Schedule…</button></div><div class="muted" id="schedline" style="font-size:12px;margin-top:6px"></div></div>
         </div>
         <div class="field" style="margin-top:14px"><span class="lbl">Apps</span><div class="row" id="apps" style="gap:6px"></div></div>
         <div class="field" style="margin-top:12px"><span class="lbl">Users (rotated across tests)</span><div class="row" id="users" style="gap:6px"></div></div>
@@ -529,6 +529,21 @@ tr.feednew td{animation:feedflash 4s ease-out}
 <div class="modal" id="jobmodal"><div class="panel">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0" id="jobtitle">Repair setup</h2><button id="jobclose">Close</button></div>
   <ul id="joblog" class="updlog"></ul>
+</div></div>
+
+<div class="modal" id="schedmodal"><div class="panel">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Scheduled tests</h2><button id="scclose">Close</button></div>
+  <p class="muted" style="font-size:13px;margin:8px 0 14px">Runs a preset or pack on the days and times you choose, on this computer, while you're signed in. Each prompt goes to the model through the AI Guard proxy, so token usage shows in AI Guard and the provider bills for it.</p>
+  <div id="scstatus" class="notice" style="display:block;margin:0 0 14px"></div>
+  <div class="form" style="display:grid;grid-template-columns:150px 1fr;gap:12px 14px;align-items:center">
+    <label class="lbl" for="scpreset">What to run</label><select id="scpreset" style="max-width:420px"></select>
+    <span class="lbl">Days</span><div class="row" id="scdays" style="gap:6px"></div>
+    <label class="lbl" for="sctimes">Times</label><div><input type="text" id="sctimes" placeholder="08:00, 13:00" style="width:220px"> <span class="muted" style="font-size:12px">24-hour clock, this computer's time zone; up to 8</span></div>
+    <label class="lbl" for="sccount">Limit per run</label><div><input type="number" id="sccount" min="0" max="500" style="width:90px"> <span class="muted" style="font-size:12px" id="sccounthint">0 = every test in it</span></div>
+    <span class="lbl">Sent through</span><div id="scapps" style="font-size:13px"></div>
+  </div>
+  <div class="row" style="gap:10px;margin-top:18px"><button class="primary" id="scsave">Save schedule</button><button id="scnow" title="Send it once now, the way the scheduler will">Run it once now</button><button id="scremove">Remove schedule</button><span class="muted" id="scmsg" style="font-size:13px"></span></div>
+  <div class="muted" id="sclast" style="font-size:12px;margin-top:14px;word-break:break-word"></div>
 </div></div>
 
 <div class="modal" id="polmodal"><div class="panel">
@@ -788,6 +803,42 @@ function presetMap(p){const A={prompt:["prompt_injection","invisible_text","toxi
   return m}
 $$("[data-preset]").forEach(b=>b.onclick=()=>openCustom(b.dataset.preset));
 $("#pmclose").onclick=()=>$("#polmodal").classList.remove("on");
+
+/* ---------- Scheduled tests: a preset or pack on set days and times, through the model */
+let SC=null;
+const DAYLBL={mon:"Mon",tue:"Tue",wed:"Wed",thu:"Thu",fri:"Fri",sat:"Sat",sun:"Sun"};
+function schedLine(){const el=$("#schedline");if(!el||!SC)return;el.textContent=SC.installed&&SC.text?"Scheduled: "+SC.text:""}
+function schedDraw(){
+  const st=SC.settings||{},timed=!!(st.at&&st.at.length);
+  $("#scstatus").className="notice"+(SC.installed?" good":"");
+  $("#scstatus").textContent=!SC.set_up?"Finish Setup first: there are no demo apps yet.":SC.installed?"On: "+SC.text+".":"No schedule is installed.";
+  $("#scpreset").innerHTML=SC.presets.map(p=>`<option value="${esc(p.id)}">${p.pack?"Pack: ":""}${esc(p.name)} (${p.tests} tests)</option>`).join("");
+  $("#scpreset").value=timed&&SC.presets.some(p=>p.id==st.preset)?st.preset:"everything";
+  const days=new Set(timed?st.days:["mon","tue","wed","thu","fri"]);
+  $("#scdays").innerHTML=SC.days.map(d=>`<label class="chk"><input type="checkbox" data-day="${d}" ${days.has(d)?"checked":""}>${DAYLBL[d]}</label>`).join("");
+  $("#sctimes").value=timed?st.at.join(", "):"08:00";
+  $("#sccount").value=timed?(st.count||0):0;
+  $("#scapps").innerHTML=SC.proxy_apps.length?SC.proxy_apps.map(a=>`${esc(a.name)} <span class="muted">(${esc(a.model||"")})</span>`).join(", ")+`<div class="muted" style="font-size:12px;margin-top:4px">Prompts rotate across these apps; replies are capped at ${SC.max_tokens} tokens. Tests of a model's reply are scanned instead (no model call).</div>`
+    :`<span style="color:var(--warn)">No app has a proxy key, so runs would be scan-only. Add an OpenAI, Anthropic or Bedrock credential in Setup.</span>`;
+  $("#scremove").disabled=!SC.installed;$("#scsave").disabled=$("#scnow").disabled=!SC.set_up;
+  $("#sclast").textContent=SC.last?"Last run: "+SC.last:"";
+  if(SC.installed&&!timed)$("#scmsg").textContent="Saving replaces the every-"+(st.every||60)+"-minutes schedule.";
+  schedCost();schedLine()}
+function schedCost(){const p=SC.presets.find(x=>x.id==$("#scpreset").value)||{tests:0},lim=+$("#sccount").value||0,n=lim?Math.min(lim,p.tests):p.tests;
+  const days=$$("[data-day]").filter(c=>c.checked).length,times=$("#sctimes").value.split(/[,\s]+/).filter(Boolean).length;
+  $("#sccounthint").textContent=`0 = every test in it · about ${n*times*days} prompts a week`}
+function schedBody(){return {preset:$("#scpreset").value,days:$$("[data-day]").filter(c=>c.checked).map(c=>c.dataset.day).join(","),at:$("#sctimes").value,count:String(+$("#sccount").value||0),mode:"proxy"}}
+async function schedOpen(){$("#scmsg").textContent="";$("#schedmodal").classList.add("on");try{SC=await api("/api/schedule");schedDraw()}catch(e){$("#scstatus").textContent=e.message}}
+$("#schedbtn").onclick=schedOpen;$("#scclose").onclick=()=>$("#schedmodal").classList.remove("on");
+$("#scpreset").onchange=schedCost;$("#sccount").oninput=schedCost;$("#sctimes").oninput=schedCost;$("#scdays").onchange=schedCost;
+$("#scsave").onclick=async()=>{const b=schedBody();if(!b.days){$("#scmsg").textContent="Choose at least one day.";return}
+  $("#scmsg").textContent="Saving…";try{SC=await api("/api/schedule",Object.assign({action:"install"},b));schedDraw();$("#scmsg").textContent="Saved."}catch(e){$("#scmsg").textContent=e.message}};
+$("#scremove").onclick=async()=>{if(!confirm("Remove the schedule? Nothing more is sent until you save one again."))return;
+  try{SC=await api("/api/schedule",{action:"remove"});schedDraw();$("#scmsg").textContent="Removed."}catch(e){$("#scmsg").textContent=e.message}};
+$("#scnow").onclick=async()=>{const b=schedBody(),p=SC.presets.find(x=>x.id==b.preset)||{tests:0},n=+b.count?Math.min(+b.count,p.tests):p.tests;
+  if(!confirm(`Send ${n} prompts now${SC.proxy_apps.length?" through the model (uses provider credit)":""}?`))return;
+  try{const r=await api("/api/schedule",Object.assign({action:"run"},b));$("#scmsg").textContent=r.message}catch(e){$("#scmsg").textContent=e.message}};
+api("/api/schedule").then(r=>{SC=r;schedLine()}).catch(()=>{});
 $("#pmapply").onclick=async()=>{$("#pmmsg").textContent="Applying…";
   if(await setPolicy({prompt:[...PM.prompt],response:[...PM.response],pii_regulated_only:$("#pmreg").checked})){$("#pmmsg").textContent="Applied. Allow about 30 seconds.";setTimeout(()=>$("#polmodal").classList.remove("on"),900)}
   else $("#pmmsg").textContent="Couldn't apply; see the message above."};
@@ -1181,11 +1232,18 @@ function howHTML(h,open){if(!h)return "";return `<details class="how" ${open?"op
   <b>Fix</b><ul>${h.fix.map(v=>`<li>${md(v)}</li>`).join("")}</ul><b>Re-test</b>${md(h.retest)}
   ${h.confirm?`<div class="confirm">Not yet confirmed in a real tenant: ${md(h.confirm_note||"")}</div>`:""}</div></details>`}
 function checksHTML(cs,help){help=help||{};return `<ul class="checks">${cs.map(c=>{const h=help[(c.id||"").startsWith("read")?"read":c.id];return `<li><span class="ic ${c.status}">${ICON[c.status]}</span><div>${esc(c.label)}${c.detail?`<div class="d">${esc(c.detail)}</div>`:""}${c.fix&&c.status!="ok"?`<div class="fx">${c.status=="info"?"":"Fix: "}${esc(c.fix)}</div>`:""}${howHTML(h,false)}</div></li>`}).join("")}</ul>`}
-function plabel(p){return p=="openai"?"OpenAI":"Anthropic"}
+function plabel(p){return {openai:"OpenAI",anthropic:"Anthropic",bedrock:"Bedrock"}[p]||p}
 function provHTML(p,f,P){
   const L=plabel(p), model=`<div id="wmodel-${p}" class="row" style="gap:8px;margin-top:8px"><span class="lbl" style="width:110px">Model</span><input type="text" data-model="${p}" value="${esc(P.model)}" style="width:260px"></div>`;
   const key=(show)=>`<div id="wkey-${p}" style="margin-top:8px;${show?"":"display:none"}"><input type="password" data-key="${p}" placeholder="Paste your ${L} API key" autocomplete="new-password" style="width:380px"></div>`;
   let body;
+  if(f.paste===false){   // Bedrock (Amazon Nova): its AWS credential is made in the AI Guard console, so reuse one or skip
+    const models=`<datalist id="wmodels-${p}">${(f.models||[]).map(m=>`<option value="${esc(m)}">`).join("")}</datalist>`;
+    const mrow=`<div id="wmodel-${p}" class="row" style="gap:8px;margin-top:8px"><span class="lbl" style="width:110px">Model id</span><input type="text" data-model="${p}" list="wmodels-${p}" value="${esc(P.model)}" style="width:300px">${models}</div><div class="muted" style="font-size:12px;margin-top:6px">Amazon Nova is usually called through an inference profile: <code>us.</code> in US regions, <code>eu.</code> or <code>apac.</code> elsewhere. The region comes from the credential.</div>`;
+    if(f.creds.length)body=`<select data-provuse="${p}" style="width:100%;max-width:520px">${f.creds.map(c=>`<option value="${c.id}" ${P.cred_id==c.id?"selected":""}>Use '${esc(c.name)}' (already in AI Guard)</option>`).join("")}<option value="skip" ${!P.cred_id?"selected":""}>Skip Bedrock</option></select>${mrow}`;
+    else body=`<div class="muted" style="font-size:13px">Optional. To send tests to Amazon Nova, add an <b>AWS Bedrock</b> provider ${f.available?"credential":"and credential"} in the AI Guard console (${f.available?"":"the provider for the Converse API, not Bedrock Agents; then "}an AWS access key and secret allowed to call <code>bedrock:InvokeModel</code>, and the region). Then press <b>Run checks again</b> on the Preflight step and choose it here.</div>`;
+    return `<div class="opt" style="display:block;cursor:default"><b>${L}</b> <span class="muted" style="font-size:12px">· Amazon Nova${f.provider_name?" · "+esc(f.provider_name):""}</span><div style="margin-top:8px">${body}</div></div>`;
+  }
   if(!f.available)body=`<div class="muted" style="font-size:13px">No ${L} provider in this tenant, so this app runs in detection mode only.</div>`;
   else if(f.creds.length)body=`<select data-provuse="${p}" style="width:100%;max-width:520px">${f.creds.map(c=>`<option value="${c.id}" ${P.cred_id==c.id?"selected":""}>Reuse '${esc(c.name)}' (already in AI Guard)</option>`).join("")}
       <option value="new" ${!P.cred_id&&P.key?"selected":""}>Enter a new key</option><option value="skip" ${!P.cred_id&&!P.key?"selected":""}>Skip: detection mode only</option></select>${key(false)}${model}`;
@@ -1257,7 +1315,7 @@ async function wizard(){
         <label class="lbl">Competitor</label><input type="text" id="wcomp" value="${esc(A.competitor)}" style="width:200px"></div>`:'<div class="muted" style="font-size:13px">The kit won\'t change this policy, and the Policy switch stays off. Preflight lists anything it lacks.</div>';
       if(create)$("#wmode").onchange=e=>{A.mode=e.target.value}};
     $("#wpol").value=A.policy=="create"?"create":String(A.policy);$("#wpol").onchange=polopts;polopts();
-    const provSync=()=>$$("[data-provuse]").forEach(sel=>{const p=sel.dataset.provuse;$(`#wkey-${p}`).style.display=sel.value=="new"?"":"none";
+    const provSync=()=>$$("[data-provuse]").forEach(sel=>{const p=sel.dataset.provuse;$(`#wkey-${p}`)&&($(`#wkey-${p}`).style.display=sel.value=="new"?"":"none");
       $(`#wmodel-${p}`).style.display=sel.value=="skip"?"none":""});
     $$("[data-provuse]").forEach(sel=>sel.onchange=provSync);provSync();
     $("#wback").onclick=()=>{W.step=1;wizard()};
@@ -1279,7 +1337,7 @@ async function wizard(){
     L.push(A.policy=="create"?`${F.kit_policy?"Use":"Create"} policy '${F.prefix}: Test all' starting in '${PLABEL[normPol(A.mode)]}' (competitor '${A.competitor}')`:`Use existing policy '${(F.policies.find(p=>p.id==A.policy)||{}).name}' unchanged`);
     const proxyOf=(p,f)=>{const P=A.providers[p],c=f.creds.find(c=>c.id==P.cred_id);
       return !f.available?"":c?` and proxy mode (${P.model}) using the existing key '${c.name}'`:P.key?` and proxy mode (${P.model}) with the new key you entered`:""};
-    Object.entries(F.providers).forEach(([p,f])=>L.push(`App '${F.prefix}: ${plabel(p)} App' with a detection key${proxyOf(p,f)||", detection mode only"}`));
+    Object.entries(F.providers).forEach(([p,f])=>{if(f.paste===false&&!proxyOf(p,f)&&!f.app_exists)return;L.push(`App '${F.prefix}: ${plabel(p)} App' with a detection key${proxyOf(p,f)||", detection mode only"}`)});
     L.push(`Rules '${F.prefix}: detection apps'${Object.entries(F.providers).some(([p,f])=>proxyOf(p,f))?` and '${F.prefix}: proxy apps'`:""}, placed after your existing rules`);
     L.push("Then scan once through each app and confirm the chosen policy handled it");
     st.innerHTML=`<div class="kicker">STEP 4 OF 5</div><h3>Review</h3>

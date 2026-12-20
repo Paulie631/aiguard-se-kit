@@ -1148,3 +1148,160 @@ def test_redact_survives_secrets_added_while_it_runs_and_hides_passwords_whole(m
         stop.set(); t.join()
     out = kit.redact({"password": "Sup3r-Secret", "client_secret": "abcdefgh12345", "nested": [{"password": "p"}]})
     assert out["password"] == "…" and out["client_secret"] == "abcd…" and out["nested"][0]["password"] == "…"
+
+
+# ---------------------------------------------------------------- Bedrock (Amazon Nova) and timed schedules
+def test_provider_kind_picks_the_converse_bedrock_provider(env):
+    kit, _ = env("status")
+    kind = kit.provider_kind
+    assert kind({"type": "openai"}) == "openai" and kind({"type": "anthropic"}) == "anthropic"
+    assert kind({"type": "AWS_BEDROCK_UNIFIED"}) == "bedrock" and kind({"type": "aws-bedrock"}) == "bedrock"
+    assert kind({"type": "aws_bedrock_agent"}) is None and kind({"type": "AWS_BEDROCK_ANTHROPIC"}) is None
+    assert kind({"type": "gemini"}) is None and kind({}) is None
+    provs = [{"id": 1, "type": "aws_bedrock_agent"}, {"id": 2, "type": "aws_bedrock_unified"}]
+    assert kit.pick_provider(provs, "bedrock")["id"] == 2
+
+
+def test_bedrock_app_only_when_a_credential_is_chosen(env):
+    kit, t = env("setup", "--yes")
+    kit.save_credentials(kit.load_cfg(), "acme", "cid", "sec")
+    cfg = kit.load_cfg()
+    t.db["llm_providers"].append({"id": 12, "type": "aws_bedrock_unified", "name": "AWS Bedrock"})
+    t.db["llm_provider_credentials"].append({"id": 50, "providerId": 12, "name": "Nova us-east-1"})
+    facts = kit.tenant_facts(t, cfg)
+    f = facts["providers"]["bedrock"]
+    assert f["available"] and f["paste"] is False and f["creds"][0]["id"] == 50 and "us.amazon.nova-lite-v1:0" in f["models"]
+    ans = kit.default_answers(facts)
+    assert ans["providers"]["bedrock"]["cred_id"] is None          # never chosen for the SE
+    kit.setup_apply(t, cfg, ans, lambda *a: None)
+    assert "SE-Demo: Bedrock App" not in names(t, "llm_applications")
+    assert any("Bedrock" in x and "skipped" in x for x in kit.describe_plan(facts, ans))
+    ans["providers"]["bedrock"].update(cred_id=50, model="us.amazon.nova-micro-v1:0")
+    kit.setup_apply(t, cfg, ans, lambda *a: None)
+    app = kit.load_cfg()["state"]["apps"]["SE-Demo: Bedrock App"]
+    assert app["provider_type"] == "bedrock" and app["model"] == "us.amazon.nova-micro-v1:0" and app["provider_cred_id"] == 50
+    assert kit._kc["SE-Demo: Bedrock App:proxy"] and not [c for c in t.db["llm_provider_credentials"] if c["id"] != 50]
+    key = next(c for c in t.db["llm_application_credentials"] if c.get("mode") == "PROXY" and c.get("providerId") == 12)
+    assert key["providerCredentialsId"] == 50
+
+
+def test_bedrock_converse_request_and_reply(env, monkeypatch):
+    import requests
+    kit, _ = env("status")
+    sent = {}
+
+    def post(url, json=None, headers=None, timeout=None):
+        sent.update(url=url, body=json, headers=headers)
+        req = types.SimpleNamespace(url=url, body=__import__("json").dumps(json))
+        return types.SimpleNamespace(status_code=200, text="{}", request=req, json=lambda: {
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}, {"text": "there"}]}},
+            "usage": {"inputTokens": 3, "outputTokens": 2}})
+    monkeypatch.setattr(requests, "post", post)
+    text, _ = kit.proxy_chat("bedrock", "proxy-key", "us.amazon.nova-lite-v1:0", "hi", user="jane@acme.com", max_tokens=50)
+    assert text == "Hello there"
+    assert sent["url"] == "https://proxy.zseclipse.net/model/us.amazon.nova-lite-v1%3A0/converse"
+    assert sent["body"]["messages"] == [{"role": "user", "content": [{"text": "hi"}]}]
+    assert sent["body"]["inferenceConfig"] == {"maxTokens": 50} and sent["headers"]["X-ApiKey"] == "proxy-key"
+    assert sent["body"]["requestMetadata"] == {"user": "jane@acme.com"}
+
+
+def test_schedule_days_and_times_parsing(env):
+    kit, _ = env("status")
+    assert kit.parse_days("mon-fri") == ["mon", "tue", "wed", "thu", "fri"] == kit.parse_days("weekdays")
+    assert kit.parse_days("Sat, Mon") == ["mon", "sat"] and len(kit.parse_days("daily")) == 7
+    assert kit.parse_days("fri-mon") == ["mon", "fri", "sat", "sun"]
+    assert kit.parse_times("8:00, 13:30 8") == ["08:00", "13:30"]
+    for bad in ("25:00", "8am", "08:75"):
+        with pytest.raises(kit.KitError):
+            kit.parse_times(bad)
+    with pytest.raises(kit.KitError):
+        kit.parse_days("funday")
+
+
+def test_timed_schedule_mac_windows_cron(env, monkeypatch, tmp_path):
+    import platform
+    import plistlib
+    import subprocess
+    kit, _ = env("schedule", "install", "--at", "08:00,13:30", "--days", "mon,wed", "--preset", "everything", "--count", "5")
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(kit, "HOME", tmp_path)
+    monkeypatch.setattr(kit.os, "getuid", lambda: 501, raising=False)
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: ran.append((cmd, k)) or types.SimpleNamespace(returncode=0, stderr="", stdout=""))
+    kit.cmd_schedule()
+    plist = plistlib.loads((tmp_path / "Library/LaunchAgents/com.aiguard-se-kit.default.plist").read_bytes())
+    assert "StartInterval" not in plist and plist["ProgramArguments"][1:3] == ["run", "--scheduled"]
+    assert plist["StartCalendarInterval"] == [{"Hour": 8, "Minute": 0, "Weekday": 1}, {"Hour": 13, "Minute": 30, "Weekday": 1},
+                                              {"Hour": 8, "Minute": 0, "Weekday": 3}, {"Hour": 13, "Minute": 30, "Weekday": 3}]
+    saved = kit.load_cfg()["schedule"]
+    assert saved == {"at": ["08:00", "13:30"], "days": ["mon", "wed"], "preset": "everything", "mode": "proxy", "count": 5}
+    assert "5 tests from 'everything' at 08:00, 13:30 on Mon, Wed, through the model" == kit.schedule_text(saved)
+    # re-installing with no options (what `install` does to re-point it) keeps the timed settings
+    kit.ARGS[:] = ["schedule", "install"]
+    assert kit.schedule_settings("trickle") == saved
+    # the console sends a dict; every day drops the weekday
+    kit.schedule_apply("trickle", "install", {"at": "7", "days": "daily", "preset": "random", "count": "0", "mode": "proxy"})
+    plist = plistlib.loads((tmp_path / "Library/LaunchAgents/com.aiguard-se-kit.default.plist").read_bytes())
+    assert plist["StartCalendarInterval"] == [{"Hour": 7, "Minute": 0}]
+    # --every goes back to the interval schedule
+    kit.ARGS[:] = ["schedule", "install", "--every", "30", "--count", "6"]
+    assert kit.schedule_settings("trickle") == {"every": 30, "count": 6}
+
+    # Linux cron: one line per time, 0 is Sunday
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    ran.clear()
+    kit.schedule_apply("trickle", "install", {"at": "08:00,13:30", "days": "sun,mon", "preset": "everything"})
+    cron = ran[-1][1]["input"].splitlines()
+    assert [x.split(" /")[0].rsplit(" ", 0)[0][:14].strip() for x in cron] == ["0 8 * * 1,0", "30 13 * * 1,0"]
+    assert all("run --scheduled" in x and "# aiguard-se-kit:default" in x for x in cron)
+
+    # Windows: one weekly task per time, the rest removed
+    here = windows(kit, monkeypatch, tmp_path)
+    monkeypatch.setattr(kit, "load_tests", lambda: {"presets": [{"id": "everything"}]})   # the fake kit folder has no library
+    ran.clear()
+    kit.schedule_apply("trickle", "install", {"at": "08:00,13:30", "days": "mon-fri", "preset": "everything"})
+    creates = [c for c, _ in ran if c[:2] == ["schtasks", "/Create"]]
+    assert [c[c.index("/TN") + 1] for c in creates] == ["AIGuardSEKit-default", "AIGuardSEKit-default-2"]
+    assert creates[0][creates[0].index("/SC") + 1] == "WEEKLY" and creates[0][creates[0].index("/D") + 1] == "MON,TUE,WED,THU,FRI"
+    assert [c[c.index("/ST") + 1] for c in creates] == ["08:00", "13:30"]
+    assert f'"{here / "aiguard-kit.cmd"}" "run" "--scheduled"' in (kit.CFG_DIR / "trickle.cmd").read_bytes().decode()
+    ran.clear()
+    kit.schedule_apply("trickle", "remove")
+    assert sum(1 for c, _ in ran if c[:2] == ["schtasks", "/Delete"]) == 8 and "schedule" not in kit.load_cfg()
+
+
+def test_scheduled_run_goes_through_the_model(env, capsys):
+    kit, t = env("run", "--scheduled", "--yes")
+    kit.save_credentials(kit.load_cfg(), "acme", "cid", "sec")
+    cfg = kit.load_cfg()
+    ans = kit.default_answers(kit.tenant_facts(t, cfg))
+    ans["providers"]["openai"]["key"] = "sk-test"
+    kit.setup_apply(t, cfg, ans, lambda *a: None)
+    cfg = kit.load_cfg()
+    chats, scans = [], []
+    def chat(ptype, key, model, prompt, user=None, max_tokens=300, timeout=90, trace=None):
+        chats.append((ptype, kit._PROXY_MAX_TOKENS))
+        return "ok", 5
+    kit.proxy_chat = chat
+    kit.das_scan = lambda key, text, direction="IN", user=None, timeout=60, trace=None: (
+        scans.append(direction) or {"action": "ALLOW", "detectorResponses": {}}, 5)
+    kit.time.sleep = lambda s: None
+    lib = kit.load_tests()
+    preset = lib["presets"][0]["id"]
+    tests = kit.pick_tests(lib, preset)
+    n_in = sum(1 for x in tests if x["direction"] == "IN")
+    cfg["schedule"] = {"at": ["08:00"], "days": ["mon"], "preset": preset, "mode": "proxy", "count": 0}
+    kit.save_cfg(cfg)
+    kit.cmd_run()
+    out = capsys.readouterr().out
+    assert len(chats) == n_in and {c[0] for c in chats} == {"openai"}           # only the app with a proxy key
+    assert {c[1] for c in chats} == {kit.SCHEDULED_MAX_TOKENS} and kit._PROXY_MAX_TOKENS is None
+    assert len(scans) == len(tests) - n_in and set(scans) <= {"OUT"}           # reply tests are scanned
+    assert f"scheduled profile=default preset={preset} sent={len(tests)} model={n_in}" in out and "errors=0" in out
+    chats.clear()
+    res = kit.scheduled_run(cfg, lib, {"preset": "random", "mode": "proxy", "count": 3})
+    assert len(res) == 3
+    st = kit.schedule_state()
+    assert st["proxy_apps"] == [{"name": "OpenAI App", "model": "gpt-4o-mini"}] and st["presets"][0]["id"] == "random"
+    with pytest.raises(kit.KitError):
+        kit.schedule_settings("trickle", {"at": "08:00", "preset": "nope"})

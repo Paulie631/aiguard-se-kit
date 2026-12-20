@@ -13,7 +13,9 @@
   ./aiguard-kit run --trickle [--count 12]   a small random batch (used by the scheduler)
   ./aiguard-kit policy [monitor|attacks|data|everything]   show or switch what the demo policy blocks
   ./aiguard-kit schedule install|remove|status [--every 60] [--count 12]
-                           keep dashboards fresh with a small batch every N minutes
+                           keep dashboards fresh with a small batch every N minutes (scan only)
+  ./aiguard-kit schedule install --at 08:00,13:00 [--days mon-fri] [--preset everything] [--count N]
+                           run a preset or pack at set times, through the model (--mode detect: scan only)
   ./aiguard-kit status     check credentials, tenant objects, the detection API and kit updates
   ./aiguard-kit teardown   delete everything this kit created (objects named with the prefix)
   ./aiguard-kit repair     check this computer's demo setup in the tenant and fix anything missing (--force: rerun)
@@ -61,7 +63,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.8.40"
+VERSION = "1.8.41"
 HERE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LAUNCHER = ".\\aiguard-kit.cmd" if WINDOWS else "./aiguard-kit"
@@ -98,7 +100,7 @@ FORCE = "--force" in ARGS
 VERBOSE = "--verbose" in ARGS or "-v" in ARGS
 VALUE_OPTS = ("--prefix", "--preset", "--mode", "--rounds", "--tests", "--port", "--profile", "--count", "--every",
               "--user", "--types", "--domain", "--via", "--zcc-url", "--out", "--region", "--client-id", "--host",
-              "--hours", "--edition", "--days", "--scene")
+              "--hours", "--edition", "--days", "--scene", "--at")
 
 
 def opt(name, default=None):
@@ -128,7 +130,25 @@ CONSOLE = "https://ai-console.zscaler.com/ai-guard/insights"
 PROVIDERS = {
     "openai": ("BEARER", "token", "gpt-4o-mini"),
     "anthropic": ("API_KEY", "key", "claude-haiku-5-5"),
+    # Amazon Nova on AWS Bedrock, through the proxy's Converse path (/model/<MODEL>/converse). Its AWS credential is
+    # added in the AI Guard console (access key, secret and region), so the kit has no key to paste: it reuses one.
+    "bedrock": (None, None, "us.amazon.nova-lite-v1:0"),
 }
+PROVIDER_LABEL = {"openai": "OpenAI", "anthropic": "Anthropic", "bedrock": "Bedrock"}
+# Model ids offered for Bedrock. In most regions Nova is called through an inference profile, hence the "us." prefix
+# (use "eu." or "apac." for those regions, or the bare id where the model is served on demand).
+BEDROCK_MODELS = ["us.amazon.nova-micro-v1:0", "us.amazon.nova-lite-v1:0", "us.amazon.nova-pro-v1:0",
+                  "us.amazon.nova-premier-v1:0", "us.amazon.nova-2-lite-v1:0"]
+
+
+def provider_kind(p):
+    """The kit's provider key for one of the tenant's LLM providers (None when the kit doesn't drive it).
+    AI Guard has three Bedrock provider types: the Converse one (any model, Nova included), the Anthropic-only
+    invoke one and Bedrock Agents. The kit uses the Converse one."""
+    t = str((p or {}).get("type") or "").lower().replace("-", "_")
+    if "bedrock" in t:
+        return None if re.search(r"agent|anthropic|claude", t) else "bedrock"
+    return t if t in PROVIDERS else None
 
 # Which console panel each detector feeds (for the GUI coverage view).
 PANELS = {
@@ -575,11 +595,22 @@ def das_scan(key, text, direction="IN", user=None, timeout=60, trace=None):
     return d, ms
 
 
+_PROXY_MAX_TOKENS = None   # a scheduled run lowers the reply length for its own calls
+
+
 def proxy_chat(ptype, key, model, prompt, user=None, max_tokens=300, timeout=90, trace=None):
     import requests
     remember_secret(key)
+    max_tokens = _PROXY_MAX_TOKENS or max_tokens
     t0 = time.time()
-    if ptype == "anthropic":
+    if ptype == "bedrock":
+        from urllib.parse import quote
+        r = requests.post(f"{PROXY_HOST}/model/{quote(model, safe='')}/converse", timeout=timeout, json={
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"maxTokens": max_tokens},
+            **({"requestMetadata": {"user": re.sub(r"[^A-Za-z0-9 _.:/=+@-]", "-", user)[:256]}} if user else {})},
+            headers={"X-ApiKey": key, "content-type": "application/json"})
+    elif ptype == "anthropic":
         r = requests.post(f"{PROXY_HOST}/v1/messages", timeout=timeout, json={
             "model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}],
             **({"metadata": {"user_id": re.sub(r"[^A-Za-z0-9_-]", "-", user)}} if user else {})},
@@ -602,7 +633,10 @@ def proxy_chat(ptype, key, model, prompt, user=None, max_tokens=300, timeout=90,
         raise KitError(f"HTTP {r.status_code}: {r.text[:300]}".replace(key, "<key>"))
     d = r.json()
     activity("proxy", f"LLM proxy ({ptype}, {model}) → reply", "ok", request=req, status=r.status_code, response=d, ms=ms)
-    if ptype == "anthropic":
+    if ptype == "bedrock":
+        text = " ".join(b.get("text", "") for b in (((d.get("output") or {}).get("message") or {}).get("content") or [])
+                        if isinstance(b, dict) and b.get("text"))
+    elif ptype == "anthropic":
         text = " ".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
     else:
         text = ((d.get("choices") or [{}])[0].get("message") or {}).get("content", "")
@@ -1235,13 +1269,6 @@ SCHEDULE_JOBS = {
 }
 
 
-def schedule_cmdline(count, job="trickle"):
-    exe = (SCHEDULE_BASE or HERE) / ("aiguard-kit.cmd" if WINDOWS else "aiguard-kit")
-    if job == "zia":
-        return [str(exe), "zia", "traffic", "--count", str(count), "--profile", PROFILE, "--yes"]
-    return [str(exe), "run", "--trickle", "--count", str(count), "--profile", PROFILE, "--yes"]
-
-
 def _job_cfg(cfg_, job, value=None, remove=False):
     path = SCHEDULE_JOBS[job]["cfg"]
     node = cfg_
@@ -1254,22 +1281,133 @@ def _job_cfg(cfg_, job, value=None, remove=False):
     return node.get(path[-1])
 
 
+DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def parse_days(text):
+    """'mon-fri', 'mon,wed,fri', 'weekdays', 'daily' -> sorted day names."""
+    t = str(text or "weekdays").lower().replace(" ", "")
+    t = {"weekdays": "mon-fri", "daily": "mon-sun", "everyday": "mon-sun", "all": "mon-sun", "weekends": "sat,sun"}.get(t, t)
+    out = set()
+    for part in filter(None, t.split(",")):
+        a, _, b = part.partition("-")
+        a, b = a[:3], (b or a)[:3]
+        if a not in DAY_NAMES or b not in DAY_NAMES:
+            raise KitError(f"Don't know the day '{part}'. Use mon, tue, wed, thu, fri, sat, sun (for example mon-fri).")
+        i, j = DAY_NAMES.index(a), DAY_NAMES.index(b)
+        out.update(DAY_NAMES[i:j + 1] if i <= j else DAY_NAMES[i:] + DAY_NAMES[:j + 1])
+    if not out:
+        raise KitError("Choose at least one day.")
+    return [d for d in DAY_NAMES if d in out]
+
+
+def parse_times(text):
+    """'8:00, 13:30' -> ['08:00', '13:30'] (24-hour clock, this computer's time zone)."""
+    out = set()
+    for part in filter(None, re.split(r"[,\s]+", str(text or ""))):
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", part)
+        if not m or int(m[1]) > 23 or int(m[2] or 0) > 59:
+            raise KitError(f"Don't know the time '{part}'. Use the 24-hour clock, such as 08:00 or 13:30.")
+        out.add(f"{int(m[1]):02d}:{int(m[2] or 0):02d}")
+    if len(out) > 8:
+        raise KitError("At most 8 times a day.")
+    return sorted(out)
+
+
+def schedule_settings(job, src=None):
+    """The job's settings from the command line (or a dict from the console), over what's saved, over the defaults.
+    A schedule is either timed ("at" + "days": a chosen preset, sent to the model) or the older every-N-minutes."""
+    spec = SCHEDULE_JOBS[job]
+    saved = _job_cfg(load_cfg(), job) or {}
+    get = (lambda k: (src or {}).get(k)) if src is not None else (lambda k: opt(k))
+    at = get("at")
+    if job != "trickle" or (at is None and (get("every") is not None or not saved.get("at"))):
+        return {"every": max(15, int(get("every") or saved.get("every", spec["every"]))),
+                "count": int(get("count") or saved.get("count", spec["count"]))}
+    preset = get("preset") or saved.get("preset") or "everything"
+    if preset != "random" and preset not in {x["id"] for x in load_tests()["presets"]}:
+        raise KitError(f"Unknown preset '{preset}'. Choose: random, "
+                       + ", ".join(x["id"] for x in load_tests()["presets"]))
+    mode = get("mode") or saved.get("mode") or "proxy"
+    if mode not in ("proxy", "detect"):
+        raise KitError("--mode is proxy (through the model) or detect (scan only).")
+    count = get("count")
+    count = int(count) if count not in (None, "") else (saved.get("count") if get("preset") is None else 0)
+    return {"at": parse_times(at if at is not None else ",".join(saved.get("at", []))),
+            "days": parse_days(get("days") or ",".join(saved.get("days", [])) or "weekdays"),
+            "preset": preset, "mode": mode, "count": max(0, int(count or 0))}
+
+
+def schedule_state():
+    """For the console's Schedule dialog."""
+    c = load_cfg()
+    st = c.get("schedule") or {}
+    lib = load_tests()
+    apps = c.get("state", {}).get("apps", {})
+    log_file = CFG_DIR / "trickle.log"
+    last = ""
+    try:
+        last = [x for x in log_file.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()][-1][:400]
+    except (OSError, IndexError):
+        pass
+    count = {p["id"]: sum(1 for t in lib["tests"] if t["group"] in p["groups"]) for p in lib["presets"]}
+    return {"installed": schedule_installed(), "settings": st, "text": schedule_text(st) if st else "",
+            "presets": [{"id": "random", "name": "Random batch of core tests", "tests": 12}]
+            + [{"id": p["id"], "name": p["name"], "tests": count[p["id"]], "pack": bool(p.get("pack"))}
+               for p in lib["presets"]],
+            "proxy_apps": [{"name": n.split(": ", 1)[-1], "model": a.get("model")} for n, a in apps.items()
+                           if a.get("proxy_cred_id") and kc_has(f"{n}:proxy")],
+            "set_up": bool(apps), "last": last, "log": str(log_file), "days": DAY_NAMES,
+            "max_tokens": SCHEDULED_MAX_TOKENS}
+
+
+def schedule_text(st, spec=None):
+    if st.get("at"):
+        days = st["days"]
+        d = "every day" if len(days) == 7 else "weekdays" if days == DAY_NAMES[:5] else ", ".join(x.capitalize() for x in days)
+        what = "a random batch" if st["preset"] == "random" else f"'{st['preset']}'"
+        n = f"{st['count']} tests from " if st.get("count") else ""
+        return (f"{n}{what} at {', '.join(st['at'])} on {d}, "
+                + ("through the model" if st.get("mode") == "proxy" else "scan only"))
+    return f"{st['count']} {(spec or SCHEDULE_JOBS['trickle'])['what']} every {st['every']} minutes"
+
+
+def schedule_cmdline(count, job="trickle", timed=False):
+    exe = (SCHEDULE_BASE or HERE) / ("aiguard-kit.cmd" if WINDOWS else "aiguard-kit")
+    if job == "zia":
+        return [str(exe), "zia", "traffic", "--count", str(count), "--profile", PROFILE, "--yes"]
+    if timed:   # what it sends is read from the saved settings when it runs
+        return [str(exe), "run", "--scheduled", "--profile", PROFILE, "--yes"]
+    return [str(exe), "run", "--trickle", "--count", str(count), "--profile", PROFILE, "--yes"]
+
+
 def cmd_schedule(job="trickle"):
+    action = next((a for a in ARGS if a in ("install", "remove", "status")), "status")
+    head(f"Scheduled {'ZIA traffic' if job == 'zia' else 'traffic'}")
+    schedule_apply(job, action, None, say={"ok": ok, "info": info})
+
+
+def schedule_apply(job, action, src=None, say=None):
+    """Installs, removes or reports the job with this computer's scheduler (launchd, Task Scheduler or cron).
+    -> a one-line result. src: settings from the console; None reads the command line."""
     import platform
     import subprocess
+    say = say or {"ok": lambda m: None, "info": lambda m: None}
     spec = SCHEDULE_JOBS[job]
-    action = next((a for a in ARGS if a in ("install", "remove", "status")), "status")
-    saved = _job_cfg(load_cfg(), job) or {}
-    every = max(15, int(opt("every", str(saved.get("every", spec["every"])))))
-    count = int(opt("count", str(saved.get("count", spec["count"]))))
+    st = schedule_settings(job, src) if action != "remove" else (_job_cfg(load_cfg(), job) or {})
+    timed = bool(st.get("at"))
+    if timed and action == "install" and not st["at"]:
+        raise KitError("Give at least one time, such as --at 08:00.")
     if action in ("install", "remove"):
         cfg_ = load_cfg()
-        _job_cfg(cfg_, job, {"every": every, "count": count}, remove=action == "remove")
+        _job_cfg(cfg_, job, st, remove=action == "remove")
         save_cfg(cfg_)
     label = spec["label"].format(p=PROFILE)
     log_file = CFG_DIR / f"{spec['file']}.log"
     system = platform.system()
-    head(f"Scheduled {'ZIA traffic' if job == 'zia' else 'traffic'} ({system})")
+    cmd = schedule_cmdline(st.get("count", spec["count"]), job, timed)
+    desc = schedule_text(st, spec) if action != "remove" and (st.get("at") or st.get("every")) else ""
+    out = ""
     if system == "Darwin":
         import plistlib
         plist = HOME / "Library/LaunchAgents" / f"{label}.plist"
@@ -1277,8 +1415,15 @@ def cmd_schedule(job="trickle"):
         if action == "install":
             CFG_DIR.mkdir(parents=True, exist_ok=True)
             plist.parent.mkdir(parents=True, exist_ok=True)
+            if timed:   # launchd: Weekday 0 is Sunday
+                h_m = [tuple(int(x) for x in t.split(":")) for t in st["at"]]
+                days = [None] if len(st["days"]) == 7 else [(DAY_NAMES.index(d) + 1) % 7 for d in st["days"]]
+                when = {"StartCalendarInterval": [dict({"Hour": h, "Minute": m}, **({} if d is None else {"Weekday": d}))
+                                                  for d in days for h, m in h_m]}
+            else:
+                when = {"StartInterval": st["every"] * 60}
             plist.write_bytes(plistlib.dumps({
-                "Label": label, "ProgramArguments": schedule_cmdline(count, job), "StartInterval": every * 60,
+                "Label": label, "ProgramArguments": cmd, **when,
                 "RunAtLoad": False, "StandardOutPath": str(log_file),
                 "StandardErrorPath": str(log_file),
                 "EnvironmentVariables": {"PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -1287,53 +1432,75 @@ def cmd_schedule(job="trickle"):
             r = subprocess.run(["launchctl", "bootstrap", dom, str(plist)], capture_output=True, text=True)
             if r.returncode:
                 raise KitError(f"launchctl couldn't load the job: {r.stderr.strip()}")
-            ok(f"Installed: {count} {spec['what']} every {every} minutes. Log: {log_file}")
+            out = f"Installed: {desc}. Log: {log_file}"
+            say["ok"](out)
             if job == "trickle":
-                info("The first run may ask for keychain access. Choose 'Always Allow' so later runs work unattended.")
+                say["info"]("The first run may ask for keychain access. Choose 'Always Allow' so later runs work unattended.")
+            if timed:
+                say["info"]("It runs while this Mac is awake and you're signed in; a time missed asleep runs on wake.")
         elif action == "remove":
             subprocess.run(["launchctl", "bootout", dom, str(plist)], capture_output=True)
             plist.unlink(missing_ok=True)
-            ok("Removed")
+            out = "Removed"
+            say["ok"](out)
         else:
             r = subprocess.run(["launchctl", "print", f"{dom}/{label}"], capture_output=True, text=True)
-            (ok if r.returncode == 0 else info)("Installed and loaded" if r.returncode == 0 else "Not installed")
+            out = f"Installed and loaded: {desc}" if r.returncode == 0 else "Not installed"
+            say["ok" if r.returncode == 0 else "info"](out)
     elif system == "Windows":
         name = spec["task"].format(p=PROFILE)
         wrapper = CFG_DIR / f"{spec['file']}.cmd"
+        names = [name] + [f"{name}-{i}" for i in range(2, 9)]   # one task per time of day
+        if action in ("install", "remove"):
+            for n in names[1:] if action == "install" else names:
+                subprocess.run(["schtasks", "/Delete", "/F", "/TN", n], capture_output=True)
         if action == "install":
             ensure_windows_launcher()
             CFG_DIR.mkdir(parents=True, exist_ok=True)
             # schtasks limits /TR to 261 characters and doesn't capture output, so run a small wrapper that logs
-            cmdline = " ".join(f'"{x}"' for x in schedule_cmdline(count, job))
+            cmdline = " ".join(f'"{x}"' for x in cmd)
             wrapper.write_bytes((f'@echo off\r\nset NO_COLOR=1\r\ncd /d "{SCHEDULE_BASE or HERE}"\r\n'
                                  f'call {cmdline} >> "{log_file}" 2>&1\r\n').encode("utf-8"))
             tr = f'"{wrapper}"'
-            r = subprocess.run(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(every), "/TN", name, "/TR", tr],
-                               capture_output=True, text=True)
-            if r.returncode:
-                raise KitError(f"schtasks failed: {r.stderr.strip() or r.stdout.strip()}")
-            ok(f"Installed task '{name}': {count} {spec['what']} every {every} minutes. Log: {log_file}")
-            info("It runs only while you're signed in to Windows.")
+            runs = [(n, ["/SC", "WEEKLY", "/D", ",".join(d.upper() for d in st["days"]), "/ST", t])
+                    for n, t in zip(names, st["at"])] if timed else [(name, ["/SC", "MINUTE", "/MO", str(st["every"])])]
+            for n, when in runs:
+                r = subprocess.run(["schtasks", "/Create", "/F", *when, "/TN", n, "/TR", tr],
+                                   capture_output=True, text=True)
+                if r.returncode:
+                    raise KitError(f"schtasks failed: {r.stderr.strip() or r.stdout.strip()}")
+            out = f"Installed task '{name}': {desc}. Log: {log_file}"
+            say["ok"](out)
+            say["info"]("It runs only while you're signed in to Windows.")
         elif action == "remove":
-            subprocess.run(["schtasks", "/Delete", "/F", "/TN", name], capture_output=True)
             wrapper.unlink(missing_ok=True)
-            ok("Removed")
+            out = "Removed"
+            say["ok"](out)
         else:
             r = subprocess.run(["schtasks", "/Query", "/TN", name], capture_output=True, text=True)
-            (ok if r.returncode == 0 else info)("Installed" if r.returncode == 0 else "Not installed")
+            out = f"Installed: {desc}" if r.returncode == 0 else "Not installed"
+            say["ok" if r.returncode == 0 else "info"](out)
     else:
         marker = spec["marker"].format(p=PROFILE)
         cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
         lines = [x for x in cur.splitlines() if marker not in x]
         if action == "install":
-            when = f"*/{every} * * * *" if every < 60 else f"0 */{max(1, every // 60)} * * *"
-            cmd = " ".join(schedule_cmdline(count, job))
-            lines.append(f"{when} {cmd} >> {log_file} 2>&1 {marker}")
+            line = " ".join(cmd)
+            if timed:   # cron: 0 is Sunday
+                dow = "*" if len(st["days"]) == 7 else ",".join(str((DAY_NAMES.index(d) + 1) % 7) for d in st["days"])
+                whens = [f"{int(t[3:])} {int(t[:2])} * * {dow}" for t in st["at"]]
+            else:
+                every = st["every"]
+                whens = [f"*/{every} * * * *" if every < 60 else f"0 */{max(1, every // 60)} * * *"]
+            lines += [f"{when} {line} >> {log_file} 2>&1 {marker}" for when in whens]
         if action in ("install", "remove"):
             subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True)
-            ok("Installed" if action == "install" else "Removed")
+            out = f"Installed: {desc}" if action == "install" else "Removed"
+            say["ok"](out)
         else:
-            (ok if marker in cur else info)("Installed" if marker in cur else "Not installed")
+            out = f"Installed: {desc}" if marker in cur else "Not installed"
+            say["ok" if marker in cur else "info"](out)
+    return out
 
 
 # ---------------------------------------------------------------- install (double-click installers)
@@ -1696,10 +1863,19 @@ def preflight(cfg, write_probe=False):
             add("write", "Create and delete permission", "fail", str(e)[:200],
                 "The API client can read but not change AI Guard. Give it full AI Guard access in ZIdentity.")
 
-    types = {p.get("type") for p in snap["llm_providers"]}
+    types = {provider_kind(p) for p in snap["llm_providers"]}
     for ptype, label in (("openai", "OpenAI"), ("anthropic", "Anthropic")):
         add("prov-" + ptype, f"{label} provider available", "ok" if ptype in types else "warn",
             "" if ptype in types else "Proxy mode won't be available for this app; detection mode still works.")
+    brk = pick_provider(snap["llm_providers"], "bedrock")
+    bcreds = [c for c in snap["llm_provider_credentials"] if brk and c.get("providerId") == brk["id"]]
+    add("prov-bedrock", "AWS Bedrock provider and credential (optional, for Amazon Nova)",
+        "ok" if bcreds else "info",
+        f"'{brk.get('name')}' with {len(bcreds)} credential{'s' if len(bcreds) != 1 else ''}" if bcreds else
+        ("Provider found, but it has no credential yet" if brk else "No AWS Bedrock provider in this tenant"),
+        "" if bcreds else "Only needed for the Bedrock (Amazon Nova) app. In the AI Guard console add an AWS Bedrock "
+        "provider (the one for the Converse API, not Bedrock Agents) and a credential for it: an AWS access key and "
+        "secret that may call bedrock:InvokeModel, and the region. Then run setup again and choose it.")
 
     mine = [o for r in ("policies", "policy_match_rules", "llm_applications") for o in snap[r] if is_mine(o)]
     add("existing", "Earlier kit objects", "info", f"{len(mine)} found" if mine else "none - fresh setup")
@@ -1809,18 +1985,20 @@ def tenant_facts(t, cfg):
 
 def pick_provider(providers, ptype):
     """The tenant's provider of this type: the built-in (public) one first."""
-    return next((p for p in providers if p.get("type") == ptype and p.get("public")), None) or \
-        next((p for p in providers if p.get("type") == ptype), None)
+    return next((p for p in providers if provider_kind(p) == ptype and p.get("public")), None) or \
+        next((p for p in providers if provider_kind(p) == ptype), None)
 
 
 def provider_facts(snap, st, ptype, default_model):
-    label = "OpenAI" if ptype == "openai" else "Anthropic"
+    label = PROVIDER_LABEL[ptype]
     prov = pick_provider(snap["llm_providers"], ptype)
     creds = [{"id": c["id"], "name": c.get("name", f"credential {c['id']}"), "mine": is_mine(c)}
              for c in snap["llm_provider_credentials"] if prov and c.get("providerId") == prov["id"]]
     creds.sort(key=lambda c: (not c["mine"], c["name"].lower()))   # the kit's own key first
     return {"label": label, "available": bool(prov), "provider_name": (prov or {}).get("name"), "creds": creds,
-            "has_key": bool(creds),
+            "has_key": bool(creds), "paste": bool(PROVIDERS[ptype][0]),   # False: its credential is made in AI Guard
+            "app_exists": f"{PREFIX}: {label} App" in st.get("apps", {}),
+            "models": BEDROCK_MODELS if ptype == "bedrock" else [],
             "model": (st.get("apps", {}).get(f"{PREFIX}: {label} App") or {}).get("model", default_model)}
 
 
@@ -1842,6 +2020,9 @@ def describe_plan(facts, ans):
             proxy = f"proxy mode ({p.get('model')}) using the existing key '{cred['name']}'"
         elif f["available"] and p.get("key"):
             proxy = f"proxy mode ({p.get('model')}) with the new key you entered"
+        elif not f["paste"] and not f.get("app_exists"):
+            lines.append(f"{f['label']} (Amazon Nova): skipped, no AWS credential chosen")
+            continue
         else:
             proxy = "detection mode only"
         lines.append(f"App '{PREFIX}: {f['label']} App', detection key, {proxy}")
@@ -1852,7 +2033,9 @@ def describe_plan(facts, ans):
 
 def default_answers(facts):
     return {"existing": "keep", "policy": "create", "mode": "monitor", "competitor": facts["competitor"],
-            "providers": {k: {"key": None, "model": v["model"], "cred_id": v["creds"][0]["id"] if v["creds"] else None}
+            # an optional provider (Bedrock) is never chosen for the SE: they pick its credential in Choices
+            "providers": {k: {"key": None, "model": v["model"],
+                              "cred_id": v["creds"][0]["id"] if v["creds"] and v["paste"] else None}
                           for k, v in facts["providers"].items()}}
 
 
@@ -1984,8 +2167,13 @@ def setup_apply(t, cfg, ans, log):
     for ptype, (ctype, field, model) in PROVIDERS.items():
         choice = (ans.get("providers") or {}).get(ptype, {})
         prov = pick_provider(providers, ptype)
-        label = "OpenAI" if ptype == "openai" else "Anthropic"
+        label = PROVIDER_LABEL[ptype]
         app_name = f"{PREFIX}: {label} App"
+        if not ctype and choice.get("cred_id") is None and app_name not in st["apps"]:
+            # an optional provider (Bedrock): no app at all unless a credential was chosen for it
+            log("info", f"{label}: skipped (no AWS credential chosen). To add it, create the credential in the "
+                        f"AI Guard console, then rerun setup and pick it in Choices.")
+            continue
         a = st["apps"].get(app_name) or {}
         found = next((x for x in apps if x.get("name") == app_name), None)
         if found:
@@ -2026,7 +2214,7 @@ def setup_apply(t, cfg, ans, log):
             continue
         usable = {c["id"]: c for c in pcreds if c.get("providerId") == prov["id"]}
         pc_id = None
-        if choice.get("key"):
+        if choice.get("key") and ctype:
             pc = t.call("llm_provider_credentials", "add_credential", name=f"{PREFIX}: {label} API key",
                         providerId=prov["id"], apiCredentials={"type": ctype, field: choice["key"]})
             pc_id = pc["id"]
@@ -2218,6 +2406,19 @@ def cmd_setup():
         info("A provider key adds real LLM calls through the AI Guard proxy (token usage).")
         for ptype, f in facts["providers"].items():
             label, p = f["label"], ans["providers"][ptype]
+            if not f["paste"]:   # Bedrock: reuse a credential made in the AI Guard console, or skip
+                if not f["creds"]:
+                    info(f"{label} (Amazon Nova): no AWS Bedrock credential in this tenant, so it's skipped. "
+                         f"Add one in the AI Guard console to use it.")
+                    p.update(cred_id=None, key=None)
+                    continue
+                opts = [f"Use '{c['name']}' (already in AI Guard)" for c in f["creds"]] + [f"Skip {label}"]
+                cur = next((i for i, c in enumerate(f["creds"]) if c["id"] == p.get("cred_id")), 0)
+                i = menu(f"{label} (Amazon Nova) through the proxy:", opts, default=cur + 1)
+                p.update(cred_id=f["creds"][i]["id"] if i < len(f["creds"]) else None, key=None)
+                if p.get("cred_id"):
+                    p["model"] = ask(f"{label} model id", p["model"])
+                continue
             if not f["available"]:
                 warn(f"{label}: no {label} provider in this tenant, so detection mode only")
                 p.update(cred_id=None, key=None)
@@ -2802,6 +3003,8 @@ def cmd_run():
     lib = load_tests()
     if "--trickle" in ARGS:
         return trickle(cfg, lib, int(opt("count", "12")))
+    if "--scheduled" in ARGS:
+        return scheduled_run(cfg, lib)
     mode = opt("mode", "detect")
     ids = opt("tests")
     tests = pick_tests(lib, opt("preset", "everything") if not ids else None, ids.split(",") if ids else None)
@@ -2828,6 +3031,53 @@ def cmd_run():
     if mode == "detect":
         print(f"  Detectors that fired: {', '.join(sorted(seen)) or 'none'}")
     print(f"  Dashboards ({CONSOLE}) update in 10-15 minutes.")
+
+
+SCHEDULED_MAX_TOKENS = 120   # a scheduled prompt only needs to reach the model; a short reply keeps the cost down
+
+
+def scheduled_run(cfg, lib, st=None):
+    """What a timed schedule sends: the saved preset (or a random batch), through the model where it can. Tests of
+    a model's reply, and apps without a proxy key, are scanned with the Detection API instead. One log line."""
+    import random
+    st = st or cfg.get("schedule") or {}
+    preset, mode, count = st.get("preset", "everything"), st.get("mode", "proxy"), int(st.get("count") or 0)
+    tests = [t for t in lib["tests"] if not t.get("pack")] if preset == "random" else pick_tests(lib, preset)
+    if preset == "random" and not count:
+        count = 12
+    if count and count < len(tests):
+        tests = random.sample(tests, count)
+    apps, users = cfg["state"]["apps"], lib["users"]
+    proxied = [n for n, a in apps.items() if a.get("proxy_cred_id") and kc_has(f"{n}:proxy")]
+    res = []
+    for i, t in enumerate(tests):
+        via_model = mode == "proxy" and proxied and t.get("direction", "IN") == "IN"
+        app = proxied[i % len(proxied)] if via_model else random.choice(list(apps))
+        res.append(_scheduled_one(cfg, t, app, random.choice(users), "proxy" if via_model else "detect"))
+        time.sleep(0.15)
+    errs = [r for r in res if r["status"] == "ERROR"]
+    sent_model = sum(1 for r in res if r["mode"] == "proxy")
+    blocked = sum(1 for r in res if r.get("action") == "BLOCK")
+    dets = sorted({d for r in res for d in r["detectors"]})
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} scheduled profile={PROFILE} preset={preset} sent={len(res)} "
+          f"model={sent_model} scan={len(res) - sent_model} blocked={blocked} errors={len(errs)} "
+          f"detectors={','.join(dets)}"
+          + ("" if proxied or mode != "proxy" else " note='no app has a proxy key, so every test was scan-only'")
+          + (f" first_error={errs[0]['error'][:160]!r}" if errs else ""))
+    if errs and len(errs) == len(res):
+        sys.exit(1)
+    return res
+
+
+def _scheduled_one(cfg, test, app, user, mode):
+    if mode != "proxy":
+        return run_one(cfg, test, app, user, "detect")
+    global _PROXY_MAX_TOKENS
+    _PROXY_MAX_TOKENS = SCHEDULED_MAX_TOKENS
+    try:
+        return run_one(cfg, test, app, user, "proxy")
+    finally:
+        _PROXY_MAX_TOKENS = None
 
 
 def trickle(cfg, lib, count):
@@ -3106,6 +3356,8 @@ def cmd_gui():
                                         "app_name": (EDITION or {}).get("app_name")})
             if path == "/api/update":
                 return self._send(200, update_status(force="force=1" in self.path))
+            if path == "/api/schedule":
+                return self._send(200, schedule_state())
             if path == "/api/health":
                 c = load_cfg()
                 try:
@@ -3420,6 +3672,28 @@ def cmd_gui():
                 except Exception as e:
                     activity("policy", f"Policy switch failed: {e}", "error")
                     return self._send(400, {"error": str(e), "fix": hint(e)})
+            if path == "/api/schedule":
+                try:
+                    action = body.get("action", "install")
+                    if action == "run":   # send it once now, in the background, the way the scheduler will
+                        st = schedule_settings("trickle", dict(body, at=body.get("at") or "08:00"))
+
+                        def once():
+                            try:
+                                scheduled_run(c, lib, st)
+                            except SystemExit:
+                                pass
+                            except Exception as e:
+                                activity("schedule", f"Scheduled run failed: {e}", "error")
+                        threading.Thread(target=once, daemon=True).start()
+                        return self._send(200, {"message": "Sending it now. Results show in Logs and in AI Guard Insights."})
+                    msg = schedule_apply("trickle", action, body if action == "install" else None)
+                    activity("schedule", f"Schedule {action}: {msg}", "ok")
+                    return self._send(200, dict(schedule_state(), message=msg))
+                except KitError as e:
+                    return self._send(400, {"error": str(e)})
+                except Exception as e:
+                    return self._send(400, {"error": f"Couldn't change the schedule: {e}"})
             if path == "/api/stop":
                 if body.get("id") in JOBS:
                     JOBS[body["id"]]["stop"] = True

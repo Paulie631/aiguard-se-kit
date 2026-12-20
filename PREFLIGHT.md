@@ -20,6 +20,7 @@ Statuses: ✓ pass · ! warning (setup can continue) · ✗ failure · · inform
 - [Create and delete permission](#write)
 - [OpenAI provider available](#prov-openai)
 - [Anthropic provider available](#prov-anthropic)
+- [AWS Bedrock provider and credential (optional, for Amazon Nova)](#prov-bedrock)
 - [Earlier kit objects](#existing)
 - [No broad rules ahead of the kit's](#rules)
 - [Reused policy covers the tests](#policy)
@@ -216,6 +217,29 @@ In the console: Setup → step 2 → **Copy report** puts the same report on the
 **Re-test:** `./aiguard-kit preflight` → ✓ Anthropic provider available
 
 > **Confirm in your tenant:** Console menu name for providers not captured yet.
+
+<a id="prov-bedrock"></a>
+## AWS Bedrock provider and credential (optional, for Amazon Nova)
+
+**What it checks:** Looks for an AWS Bedrock LLM provider in the tenant (the one for the Converse API, not Bedrock Agents or the Anthropic-only one) and a credential for it.
+
+**Why it matters:** Only needed to send tests to Amazon Nova through the proxy. Everything else works without it, so this is informational.
+
+**Verify by hand:**
+
+- AI Security console → AI Guard → LLM providers: an AWS Bedrock provider is listed.
+- LLM provider credentials: one credential belongs to that provider. It holds an AWS access key, its secret and the region.
+- In AWS: the access key's IAM user or role may call `bedrock:InvokeModel`, and the Nova model you'll use is available in that region (Bedrock → Model catalog).
+
+**Fix:**
+
+- In the AI Guard console add the AWS Bedrock provider if it's missing, then add a credential for it.
+- Run setup again and choose that credential under Bedrock in Choices. The kit then creates '<prefix>: Bedrock App' and its proxy key.
+- If a Nova call fails with a model or access error, check the model id: most regions need the inference-profile form, such as `us.amazon.nova-lite-v1:0`.
+
+**Re-test:** `./aiguard-kit preflight` → ✓ AWS Bedrock provider and credential
+
+> **Confirm in your tenant:** Bedrock through the kit hasn't been run against a real tenant yet: the provider type name the API returns, and the proxy's Converse request (POST /model/<MODEL>/converse with X-ApiKey), follow Zscaler's documentation.
 
 <a id="existing"></a>
 ## Earlier kit objects

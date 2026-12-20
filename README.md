@@ -20,7 +20,7 @@ Fill every Zscaler AI Guard dashboard in **your own** tenant in about ten minute
    ```
    Setup walks through five steps: connect, **preflight checks**, choices, review, create and verify. Nothing changes in the tenant until the last step. Prefer the terminal? `./aiguard-kit setup` runs the same wizard there.
 4. At the end, press **Populate every dashboard now**.
-5. **Optional: keep dashboards fresh** with a small batch every hour: `./aiguard-kit schedule install`
+5. **Optional: keep dashboards fresh** with a small batch every hour: `./aiguard-kit schedule install`. Or run a preset or pack on set days and times, through the model: **Schedule…** on the Test runner tab (see [Scheduled tests](#scheduled-tests)).
 6. **Check AI Guard → Insights** after 10–15 minutes.
 
 **Windows:** see [WINDOWS.md](WINDOWS.md). In short: install uv, open a new PowerShell window, and use `.\aiguard-kit.cmd` wherever this README says `./aiguard-kit` (for example `.\aiguard-kit.cmd gui`).
@@ -84,9 +84,35 @@ Keys are saved in your OS keychain. Settings that aren't secret are in `~/.aigua
 | | Detection API (default) | LLM proxy |
 |---|---|---|
 | Cost | Free, no LLM calls | Uses your provider credit |
-| Needs | Nothing extra | An OpenAI or Anthropic API key, added in setup |
+| Needs | Nothing extra | An OpenAI or Anthropic API key, added in setup; or, for Amazon Nova, an AWS Bedrock credential already in AI Guard |
 | Fills | Every detector panel, Prompt Classifications, **Users tab** | AI Applications, **token usage**, real model replies |
 | Model-reply (OUT) tests | Yes | No (the model writes the reply) |
+
+## Amazon Nova on AWS Bedrock
+
+The kit can send proxy-mode tests to Amazon Nova as a third app, `SE-Demo: Bedrock App`, next to the OpenAI and Anthropic ones.
+
+1. In the AI Guard console, add an **AWS Bedrock** LLM provider if the tenant has none (the one for the Converse API, not Bedrock Agents), and a **credential** for it: an AWS access key and secret that may call `bedrock:InvokeModel`, and the region.
+2. Run setup again (console: **Setup**, or `./aiguard-kit setup`). In **Choices**, pick that credential under **Bedrock** and the model id. The kit never sees the AWS keys: it only links its app to the credential.
+3. The model id is usually an inference profile: `us.amazon.nova-lite-v1:0` (the default), `us.amazon.nova-micro-v1:0`, `us.amazon.nova-pro-v1:0`; use `eu.` or `apac.` for those regions.
+
+Nothing is created for Bedrock unless you choose a credential. Requests go to the proxy's Converse path (`POST /model/<MODEL>/converse`).
+
+> Not yet run against a real tenant: the provider type name and the proxy request follow Zscaler's documentation. If the first Nova test fails, **Under the hood** on the result shows the exact request and reply.
+
+## Scheduled tests
+
+Two kinds of schedule, one at a time per profile:
+
+| | Every N minutes | Set days and times |
+|---|---|---|
+| Sends | A small random batch of core tests | A preset or pack you choose (or a random batch), all of it or up to a limit |
+| How | Detection API, free | Through the model (LLM proxy), using provider credit; replies capped at 120 tokens |
+| Set up | `./aiguard-kit schedule install [--every 60] [--count 12]` | **Schedule…** on the Test runner tab, or `./aiguard-kit schedule install --at 08:00,13:00 --days mon-fri --preset pack-healthcare [--count 10]` |
+
+For set times: prompts rotate across the apps that have a proxy key. Tests of a model's reply (OUT), and everything when no app has a proxy key, are scanned with the Detection API instead. `--mode detect` makes a timed schedule scan-only. Times use the 24-hour clock in this computer's time zone, up to 8 a day; days are `mon-fri`, `mon,wed,fri`, `daily` and so on. **Run it once now** in the dialog sends it straight away.
+
+It uses launchd (Mac), Task Scheduler (Windows) or cron (Linux), runs while you're signed in, and logs one line per run to `~/.aiguard-se-kit/trickle.log`. Installing one kind replaces the other.
 
 ## Commands
 
@@ -99,6 +125,7 @@ Keys are saved in your OS keychain. Settings that aren't secret are in `~/.aigua
 ./aiguard-kit run --mode=proxy --rounds=2
 ./aiguard-kit policy [monitor|attacks|data|everything]   show or switch what blocks
 ./aiguard-kit schedule install [--every 60] [--count 12]    also: schedule status, schedule remove
+./aiguard-kit schedule install --at 08:00,13:00 --days mon-fri --preset attacks   set times, through the model
 ./aiguard-kit status                     login, policy, keys, Detection API, kit updates
 ./aiguard-kit repair                     check this computer's setup in the tenant and fix anything missing
 ./aiguard-kit logs [--errors] [--follow]   recent activity; files in ~/.aiguard-se-kit/logs
