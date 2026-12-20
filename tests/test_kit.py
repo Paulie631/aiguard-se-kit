@@ -1252,7 +1252,7 @@ def test_timed_schedule_mac_windows_cron(env, monkeypatch, tmp_path):
     ran.clear()
     kit.schedule_apply("trickle", "install", {"at": "08:00,13:30", "days": "sun,mon", "preset": "everything"})
     cron = ran[-1][1]["input"].splitlines()
-    assert [x.split(" /")[0].rsplit(" ", 0)[0][:14].strip() for x in cron] == ["0 8 * * 1,0", "30 13 * * 1,0"]
+    assert [" ".join(x.split(" ")[:5]) for x in cron] == ["0 8 * * 1,0", "30 13 * * 1,0"]
     assert all("run --scheduled" in x and "# aiguard-se-kit:default" in x for x in cron)
 
     # Windows: one weekly task per time, the rest removed
