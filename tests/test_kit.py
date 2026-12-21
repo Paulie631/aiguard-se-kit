@@ -1315,3 +1315,38 @@ def test_scheduled_run_goes_through_the_model(env, capsys):
     assert st["proxy_apps"] == [{"name": "OpenAI App", "model": "gpt-4o-mini"}] and st["presets"][0]["id"] == "random"
     with pytest.raises(kit.KitError):
         kit.schedule_settings("trickle", {"at": "08:00", "preset": "nope"})
+
+
+def test_own_test_users(env, capsys):
+    kit, t = env("users", "set", "Jane.Doe@acme.com,raj@acme.com", "raj@acme.com")
+    demo = kit.load_tests()["users"]
+    kit.cmd_users()
+    lib = kit.load_tests()
+    assert lib["users"] == ["jane.doe@acme.com", "raj@acme.com"] and lib["default_users"] == demo
+    assert kit.load_cfg()["users"] == lib["users"]
+    for bad in (["not-an-email"], [f"u{i}@acme.com" for i in range(26)]):
+        with pytest.raises(kit.KitError):
+            kit.set_users(bad)
+    assert kit.load_tests()["users"] == lib["users"]            # a refused list changes nothing
+    assert kit.set_users("a@x.io; b@x.io\nc@x.io") == ["a@x.io", "b@x.io", "c@x.io"]
+    assert kit.set_users([]) == demo and "users" not in kit.load_cfg()
+
+
+def test_scheduled_run_detect_mode_never_calls_the_model(env):
+    kit, t = env("run", "--scheduled", "--yes")
+    kit.save_credentials(kit.load_cfg(), "acme", "cid", "sec")
+    cfg = kit.load_cfg()
+    ans = kit.default_answers(kit.tenant_facts(t, cfg))
+    ans["providers"]["openai"]["key"] = "sk-test"
+    kit.setup_apply(t, cfg, ans, lambda *a: None)
+    kit.set_users(["jane@acme.com"])
+    cfg = kit.load_cfg()
+    kit.proxy_chat = lambda *a, **k: (_ for _ in ()).throw(AssertionError("model called"))
+    users = []
+    kit.das_scan = lambda key, text, direction="IN", user=None, timeout=60, trace=None: (
+        users.append(user) or {"action": "ALLOW", "detectorResponses": {}}, 5)
+    kit.time.sleep = lambda s: None
+    res = kit.scheduled_run(cfg, kit.load_tests(), {"preset": "random", "mode": "detect", "count": 4})
+    assert len(res) == 4 and {r["mode"] for r in res} == {"detect"} and set(users) == {"jane@acme.com"}
+    st = kit.schedule_settings("trickle", {"at": "9", "days": "mon", "preset": "random", "mode": "detect"})
+    assert st["mode"] == "detect" and kit.schedule_text(st).endswith("scan only")

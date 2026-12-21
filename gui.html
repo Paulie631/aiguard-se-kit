@@ -420,7 +420,7 @@ tr.feednew td{animation:feedflash 4s ease-out}
             <div class="row" style="gap:8px"><button class="primary" id="run">Run selected</button><button id="stop" disabled>Stop</button><button id="schedbtn" title="Run a preset or pack on set days and times, through the model">Schedule…</button></div><div class="muted" id="schedline" style="font-size:12px;margin-top:6px"></div></div>
         </div>
         <div class="field" style="margin-top:14px"><span class="lbl">Apps</span><div class="row" id="apps" style="gap:6px"></div></div>
-        <div class="field" style="margin-top:12px"><span class="lbl">Users (rotated across tests)</span><div class="row" id="users" style="gap:6px"></div></div>
+        <div class="field" style="margin-top:12px"><span class="lbl">Users (rotated across tests) <a href="#" id="usersedit" style="font-weight:400;text-transform:none;letter-spacing:0">Change…</a></span><div class="row" id="users" style="gap:6px"></div></div>
         <div class="progress"><i id="bar"></i></div>
         <div class="stats">
           <div><b id="s-done">0</b>run</div><div><b id="s-hits">0</b>with detections</div>
@@ -531,15 +531,24 @@ tr.feednew td{animation:feedflash 4s ease-out}
   <ul id="joblog" class="updlog"></ul>
 </div></div>
 
+<div class="modal" id="usersmodal"><div class="panel">
+  <div class="row" style="justify-content:space-between"><h2 style="margin:0">Test users</h2><button id="uclose">Close</button></div>
+  <p class="muted" style="font-size:13px;margin:8px 0 12px">The user name sent with each test, shown on AI Guard's Users tab and in its logs. Use your own, such as people in your demo tenant: one email address per line, up to 25. They're labels only: the kit doesn't create or look up users in the tenant.</p>
+  <textarea id="utext" rows="8" style="width:100%;font-family:var(--mono,monospace);font-size:13px" spellcheck="false" placeholder="jane.doe@acme.com"></textarea>
+  <p class="muted" style="font-size:12px;margin:8px 0 0">With real addresses, the test prompts (fake card numbers, jailbreak attempts) show in AI Guard under those names.</p>
+  <div class="row" style="gap:10px;margin-top:14px"><button class="primary" id="usave">Save</button><button id="ureset">Use the demo users</button><span class="muted" id="umsg" style="font-size:13px"></span></div>
+</div></div>
+
 <div class="modal" id="schedmodal"><div class="panel">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Scheduled tests</h2><button id="scclose">Close</button></div>
-  <p class="muted" style="font-size:13px;margin:8px 0 14px">Runs a preset or pack on the days and times you choose, on this computer, while you're signed in. Each prompt goes to the model through the AI Guard proxy, so token usage shows in AI Guard and the provider bills for it.</p>
+  <p class="muted" style="font-size:13px;margin:8px 0 14px">Runs a preset or pack on the days and times you choose, on this computer, while you're signed in.</p>
   <div id="scstatus" class="notice" style="display:block;margin:0 0 14px"></div>
   <div class="form" style="display:grid;grid-template-columns:150px 1fr;gap:12px 14px;align-items:center">
     <label class="lbl" for="scpreset">What to run</label><select id="scpreset" style="max-width:420px"></select>
     <span class="lbl">Days</span><div class="row" id="scdays" style="gap:6px"></div>
     <label class="lbl" for="sctimes">Times</label><div><input type="text" id="sctimes" placeholder="08:00, 13:00" style="width:220px"> <span class="muted" style="font-size:12px">24-hour clock, this computer's time zone; up to 8</span></div>
     <label class="lbl" for="sccount">Limit per run</label><div><input type="number" id="sccount" min="0" max="500" style="width:90px"> <span class="muted" style="font-size:12px" id="sccounthint">0 = every test in it</span></div>
+    <label class="lbl" for="scmode">How to send</label><select id="scmode" style="max-width:420px"><option value="proxy">LLM proxy: through the model (uses provider credit)</option><option value="detect">Detection API: scan only (free, no model call)</option></select>
     <span class="lbl">Sent through</span><div id="scapps" style="font-size:13px"></div>
   </div>
   <div class="row" style="gap:10px;margin-top:18px"><button class="primary" id="scsave">Save schedule</button><button id="scnow" title="Send it once now, the way the scheduler will">Run it once now</button><button id="scremove">Remove schedule</button><span class="muted" id="scmsg" style="font-size:13px"></span></div>
@@ -804,6 +813,13 @@ function presetMap(p){const A={prompt:["prompt_injection","invisible_text","toxi
 $$("[data-preset]").forEach(b=>b.onclick=()=>openCustom(b.dataset.preset));
 $("#pmclose").onclick=()=>$("#polmodal").classList.remove("on");
 
+/* ---------- Test users: the SE's own names in place of alice, bob and the rest */
+$("#usersedit").onclick=e=>{e.preventDefault();$("#utext").value=S.lib.users.join("\n");$("#umsg").textContent="";$("#usersmodal").classList.add("on")};
+$("#uclose").onclick=()=>$("#usersmodal").classList.remove("on");
+async function usersSave(body){try{const r=await api("/api/users",body);S.lib.users=r.users;S.lib.default_users=r.default_users;refreshRunner();$("#usersmodal").classList.remove("on")}catch(e){$("#umsg").textContent=e.message}}
+$("#usave").onclick=()=>usersSave({users:$("#utext").value.split(/[\s,;]+/).filter(Boolean)});
+$("#ureset").onclick=()=>usersSave({reset:true});
+
 /* ---------- Scheduled tests: a preset or pack on set days and times, through the model */
 let SC=null;
 const DAYLBL={mon:"Mon",tue:"Tue",wed:"Wed",thu:"Thu",fri:"Fri",sat:"Sat",sun:"Sun"};
@@ -818,25 +834,28 @@ function schedDraw(){
   $("#scdays").innerHTML=SC.days.map(d=>`<label class="chk"><input type="checkbox" data-day="${d}" ${days.has(d)?"checked":""}>${DAYLBL[d]}</label>`).join("");
   $("#sctimes").value=timed?st.at.join(", "):"08:00";
   $("#sccount").value=timed?(st.count||0):0;
-  $("#scapps").innerHTML=SC.proxy_apps.length?SC.proxy_apps.map(a=>`${esc(a.name)} <span class="muted">(${esc(a.model||"")})</span>`).join(", ")+`<div class="muted" style="font-size:12px;margin-top:4px">Prompts rotate across these apps; replies are capped at ${SC.max_tokens} tokens. Tests of a model's reply are scanned instead (no model call).</div>`
-    :`<span style="color:var(--warn)">No app has a proxy key, so runs would be scan-only. Add an OpenAI, Anthropic or Bedrock credential in Setup.</span>`;
+  $("#scmode").value=timed&&st.mode=="detect"?"detect":"proxy";
   $("#scremove").disabled=!SC.installed;$("#scsave").disabled=$("#scnow").disabled=!SC.set_up;
   $("#sclast").textContent=SC.last?"Last run: "+SC.last:"";
   if(SC.installed&&!timed)$("#scmsg").textContent="Saving replaces the every-"+(st.every||60)+"-minutes schedule.";
-  schedCost();schedLine()}
+  schedMode();schedCost();schedLine()}
+function schedMode(){const proxy=$("#scmode").value=="proxy";
+  $("#scapps").innerHTML=!proxy?`Every demo app, picked at random per test.<div class="muted" style="font-size:12px;margin-top:4px">Each prompt (and each model-reply test) is scanned by the Detection API. No model is called, so it's free; Token usage and AI Applications aren't fed.</div>`
+    :SC.proxy_apps.length?SC.proxy_apps.map(a=>`${esc(a.name)} <span class="muted">(${esc(a.model||"")})</span>`).join(", ")+`<div class="muted" style="font-size:12px;margin-top:4px">Prompts rotate across these apps; replies are capped at ${SC.max_tokens} tokens, and the provider bills for them. Tests of a model's reply are scanned instead (no model call).</div>`
+    :`<span style="color:var(--warn)">No app has a proxy key, so runs would be scan-only. Add an OpenAI, Anthropic or Bedrock credential in Setup, or choose the Detection API.</span>`}
 function schedCost(){const p=SC.presets.find(x=>x.id==$("#scpreset").value)||{tests:0},lim=+$("#sccount").value||0,n=lim?Math.min(lim,p.tests):p.tests;
   const days=$$("[data-day]").filter(c=>c.checked).length,times=$("#sctimes").value.split(/[,\s]+/).filter(Boolean).length;
   $("#sccounthint").textContent=`0 = every test in it · about ${n*times*days} prompts a week`}
-function schedBody(){return {preset:$("#scpreset").value,days:$$("[data-day]").filter(c=>c.checked).map(c=>c.dataset.day).join(","),at:$("#sctimes").value,count:String(+$("#sccount").value||0),mode:"proxy"}}
+function schedBody(){return {preset:$("#scpreset").value,days:$$("[data-day]").filter(c=>c.checked).map(c=>c.dataset.day).join(","),at:$("#sctimes").value,count:String(+$("#sccount").value||0),mode:$("#scmode").value}}
 async function schedOpen(){$("#scmsg").textContent="";$("#schedmodal").classList.add("on");try{SC=await api("/api/schedule");schedDraw()}catch(e){$("#scstatus").textContent=e.message}}
 $("#schedbtn").onclick=schedOpen;$("#scclose").onclick=()=>$("#schedmodal").classList.remove("on");
-$("#scpreset").onchange=schedCost;$("#sccount").oninput=schedCost;$("#sctimes").oninput=schedCost;$("#scdays").onchange=schedCost;
+$("#scmode").onchange=schedMode;$("#scpreset").onchange=schedCost;$("#sccount").oninput=schedCost;$("#sctimes").oninput=schedCost;$("#scdays").onchange=schedCost;
 $("#scsave").onclick=async()=>{const b=schedBody();if(!b.days){$("#scmsg").textContent="Choose at least one day.";return}
   $("#scmsg").textContent="Saving…";try{SC=await api("/api/schedule",Object.assign({action:"install"},b));schedDraw();$("#scmsg").textContent="Saved."}catch(e){$("#scmsg").textContent=e.message}};
 $("#scremove").onclick=async()=>{if(!confirm("Remove the schedule? Nothing more is sent until you save one again."))return;
   try{SC=await api("/api/schedule",{action:"remove"});schedDraw();$("#scmsg").textContent="Removed."}catch(e){$("#scmsg").textContent=e.message}};
 $("#scnow").onclick=async()=>{const b=schedBody(),p=SC.presets.find(x=>x.id==b.preset)||{tests:0},n=+b.count?Math.min(+b.count,p.tests):p.tests;
-  if(!confirm(`Send ${n} prompts now${SC.proxy_apps.length?" through the model (uses provider credit)":""}?`))return;
+  if(!confirm(`Send ${n} prompts now${b.mode=="proxy"&&SC.proxy_apps.length?" through the model (uses provider credit)":" to the Detection API (scan only)"}?`))return;
   if(S.job){$("#scmsg").textContent="A run is already going. Wait for it to finish, or press Stop.";return}
   try{const r=await api("/api/schedule",Object.assign({action:"run"},b));
     // the same job the Run button makes: close the dialog so the Results table is in view as it fills

@@ -16,6 +16,7 @@
                            keep dashboards fresh with a small batch every N minutes (scan only)
   ./aiguard-kit schedule install --at 08:00,13:00 [--days mon-fri] [--preset everything] [--count N]
                            run a preset or pack at set times, through the model (--mode detect: scan only)
+  ./aiguard-kit users [set a@x.com,b@x.com | reset]   the user names sent with each test (labels only)
   ./aiguard-kit status     check credentials, tenant objects, the detection API and kit updates
   ./aiguard-kit teardown   delete everything this kit created (objects named with the prefix)
   ./aiguard-kit repair     check this computer's demo setup in the tenant and fix anything missing (--force: rerun)
@@ -63,7 +64,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.8.42"
+VERSION = "1.8.43"
 HERE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LAUNCHER = ".\\aiguard-kit.cmd" if WINDOWS else "./aiguard-kit"
@@ -677,7 +678,61 @@ def load_tests():
             lib["presets"].append({"id": "pack-" + slug(group), "name": group, "groups": [group], "pack": True})
             lib["packs"].append({"name": group, "file": f.name, "custom": custom, "count": len(p.get("tests", [])),
                                  "description": p.get("description", "")})
+    lib["default_users"] = list(lib["users"])
+    try:   # the SE's own user names for this profile, in place of alice, bob and the rest
+        mine = [u for u in (load_cfg().get("users") or []) if isinstance(u, str) and u.strip()]
+    except (OSError, ValueError):
+        mine = []
+    if mine:
+        lib["users"] = mine
     return lib
+
+
+MAX_USERS = 25
+
+
+def set_users(users):
+    """Saves the user names sent with every test (shown on AI Guard's Users tab). They're labels: the kit never
+    creates or looks up users in the tenant. An empty list goes back to the kit's demo users. -> the list in use."""
+    if isinstance(users, str):
+        users = re.split(r"[,;\s]+", users)
+    out = []
+    for u in users or []:
+        u = str(u).strip().lower()
+        if not u:
+            continue
+        if not re.fullmatch(r"[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}", u) or len(u) > 120:
+            raise KitError(f"'{u[:60]}' isn't an email address. Use addresses such as jane.doe@acme.com.")
+        if u not in out:
+            out.append(u)
+    if len(out) > MAX_USERS:
+        raise KitError(f"At most {MAX_USERS} users.")
+    cfg = load_cfg()
+    if out:
+        cfg["users"] = out
+    else:
+        cfg.pop("users", None)
+    save_cfg(cfg)
+    return load_tests()["users"]
+
+
+def cmd_users():
+    """./aiguard-kit users [set a@x.com,b@x.com | reset]"""
+    head("Test users")
+    if "reset" in ARGS:
+        set_users([])
+        ok("Back to the kit's demo users")
+    elif "set" in ARGS:
+        rest = [a for a in ARGS[ARGS.index("set") + 1:] if not a.startswith("-")]
+        if not rest:
+            raise KitError("Give the addresses: ./aiguard-kit users set jane@acme.com,raj@acme.com")
+        set_users(",".join(rest))
+        ok("Saved")
+    lib = load_tests()
+    for u in lib["users"]:
+        info(u)
+    info("These are sent with each test and show on AI Guard's Users tab. Nothing is created in the tenant."
+         + ("" if lib["users"] != lib["default_users"] else " Change them: ./aiguard-kit users set a@x.com,b@x.com"))
 
 
 def import_pack(name, rows):
@@ -3767,6 +3822,14 @@ def cmd_gui():
                     return self._send(400, {"error": str(e)})
                 except Exception as e:
                     return self._send(400, {"error": f"Couldn't change the schedule: {e}"})
+            if path == "/api/users":
+                try:
+                    users = set_users([] if body.get("reset") else body.get("users") or [])
+                    activity("users", f"Test users set: {len(users)}", "ok")
+                    lib2 = load_tests()
+                    return self._send(200, {"users": users, "default_users": lib2["default_users"]})
+                except KitError as e:
+                    return self._send(400, {"error": str(e)})
             if path == "/api/stop":
                 if body.get("id") in JOBS:
                     JOBS[body["id"]]["stop"] = True
@@ -3917,7 +3980,7 @@ def main():
     cmds = {"setup": cmd_setup, "preflight": cmd_preflight, "gui": cmd_gui, "run": cmd_run, "status": cmd_status, "teardown": cmd_teardown,
             "policy": cmd_policy, "schedule": cmd_schedule, "install": cmd_install, "uninstall": cmd_uninstall,
             "update": cmd_update, "repair": cmd_repair, "logs": cmd_logs, "zia": cmd_zia, "eai": cmd_eai, "ready": cmd_ready,
-            "todo": cmd_todo}
+            "todo": cmd_todo, "users": cmd_users}
     if cmd not in cmds:
         print(__doc__)
         return

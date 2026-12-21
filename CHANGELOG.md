@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.43
+- **Use your own test users.** **Change…** next to Users on the Test runner tab (or `./aiguard-kit users set
+  a@x.com,b@x.com`) replaces alice, bob and the rest with up to 25 email addresses of your own, saved per profile and
+  kept across updates. The Test runner, guided demos and schedules use them. They're labels sent with each test; the
+  kit doesn't create or look up users in the tenant.
+- **Schedules: choose LLM proxy or Detection API.** **How to send** in the Schedule dialog picks between sending each
+  prompt through the model (uses provider credit) and scanning only (free, no model call).
+
 ## 1.8.42
 - **Scheduled runs show in the console's Results.** **Run it once now** closes the dialog and fills the Results table
   as each prompt comes back, with the progress bar and Stop, like Run selected. A run the computer's scheduler starts
