@@ -555,6 +555,9 @@ tr.feednew td{animation:feedflash 4s ease-out}
     <label class="lbl" for="sccount">Limit per run</label><div><input type="number" id="sccount" min="0" max="500" style="width:90px"> <span class="muted" style="font-size:12px" id="sccounthint">0 = every test in it</span></div>
     <label class="lbl" for="scmode">How to send</label><select id="scmode" style="max-width:420px"><option value="proxy">LLM proxy: through the model (uses provider credit)</option><option value="detect">Detection API: scan only (free, no model call)</option></select>
     <span class="lbl">Sent through</span><div id="scapps" style="font-size:13px"></div>
+    <label class="lbl" for="scpolicy">Policy</label><div><select id="scpolicy" style="max-width:420px"></select>
+      <label class="chk" id="screstorewrap" style="margin-top:6px"><input type="checkbox" id="screstore" checked>Put the policy back when the run ends</label>
+      <div class="muted" style="font-size:12px;margin-top:4px" id="scpolhint"></div></div>
   </div>
   <div class="row" style="gap:10px;margin-top:18px"><button class="primary" id="scsave">Save schedule</button><button id="scnow" title="Send it once now, the way the scheduler will">Run it once now</button><button id="scremove">Remove schedule</button><span class="muted" id="scmsg" style="font-size:13px"></span></div>
   <div class="muted" id="sclast" style="font-size:12px;margin-top:14px;word-break:break-word"></div>
@@ -854,6 +857,8 @@ function schedDraw(){
   $("#scdays").innerHTML=SC.days.map(d=>`<label class="chk"><input type="checkbox" data-day="${d}" ${days.has(d)?"checked":""}>${DAYLBL[d]}</label>`).join("");
   $("#sctimes").value=timed?st.at.join(", "):"08:00";
   $("#sccount").value=timed?(st.count||0):0;
+  $("#scpolicy").innerHTML=`<option value="">Leave it as it is</option>`+(SC.policies||[]).map(p=>`<option value="${p.id}">Switch to ${esc(p.name)}</option>`).join("");
+  $("#scpolicy").value=timed&&st.policy?st.policy:"";$("#screstore").checked=!timed||st.restore!==false;schedPol();
   $("#scmode").value=timed&&st.mode=="detect"?"detect":"proxy";
   $("#scremove").disabled=!SC.installed;$("#scsave").disabled=$("#scnow").disabled=!SC.set_up;
   $("#sclast").textContent=SC.last?"Last run: "+SC.last:"";
@@ -863,24 +868,26 @@ function schedMode(){const proxy=$("#scmode").value=="proxy";
   $("#scapps").innerHTML=!proxy?`Every demo app, picked at random per test.<div class="muted" style="font-size:12px;margin-top:4px">Each prompt (and each model-reply test) is scanned by the Detection API. No model is called, so it's free; Token usage and AI Applications aren't fed.</div>`
     :SC.proxy_apps.length?SC.proxy_apps.map(a=>`${esc(a.name)} <span class="muted">(${esc(a.model||"")})</span>`).join(", ")+`<div class="muted" style="font-size:12px;margin-top:4px">Prompts rotate across these apps; replies are capped at ${SC.max_tokens} tokens, and the provider bills for them. Tests of a model's reply are scanned instead (no model call).</div>`
     :`<span style="color:var(--warn)">No app has a proxy key, so runs would be scan-only. Add an OpenAI, Anthropic or Bedrock credential in Setup, or choose the Detection API.</span>`}
+function schedPol(){const on=!!$("#scpolicy").value;$("#screstorewrap").style.display=on?"":"none";
+  $("#scpolhint").textContent=on?"The run switches the kit's demo policy first and waits about 35 seconds for it to apply. Anyone else testing against this policy during the run sees the same switch.":"Tests run against whatever the policy is set to at the time."}
 function schedCost(){const p=SC.presets.find(x=>x.id==$("#scpreset").value)||{tests:0},lim=+$("#sccount").value||0,n=lim?Math.min(lim,p.tests):p.tests;
   const days=$$("[data-day]").filter(c=>c.checked).length,times=$("#sctimes").value.split(/[,\s]+/).filter(Boolean).length;
   $("#sccounthint").textContent=`0 = every test in it · about ${n*times*days} prompts a week`}
-function schedBody(){return {preset:$("#scpreset").value,days:$$("[data-day]").filter(c=>c.checked).map(c=>c.dataset.day).join(","),at:$("#sctimes").value,count:String(+$("#sccount").value||0),mode:$("#scmode").value}}
+function schedBody(){return {preset:$("#scpreset").value,days:$$("[data-day]").filter(c=>c.checked).map(c=>c.dataset.day).join(","),at:$("#sctimes").value,count:String(+$("#sccount").value||0),mode:$("#scmode").value,policy:$("#scpolicy").value||"keep",restore:$("#screstore").checked}}
 async function schedOpen(){$("#scmsg").textContent="";$("#schedmodal").classList.add("on");try{SC=await api("/api/schedule");schedDraw()}catch(e){$("#scstatus").textContent=e.message}}
 $("#schedbtn").onclick=schedOpen;$("#scclose").onclick=()=>$("#schedmodal").classList.remove("on");
-$("#scmode").onchange=schedMode;$("#scpreset").onchange=schedCost;$("#sccount").oninput=schedCost;$("#sctimes").oninput=schedCost;$("#scdays").onchange=schedCost;
+$("#scmode").onchange=schedMode;$("#scpolicy").onchange=schedPol;$("#scpreset").onchange=schedCost;$("#sccount").oninput=schedCost;$("#sctimes").oninput=schedCost;$("#scdays").onchange=schedCost;
 $("#scsave").onclick=async()=>{const b=schedBody();if(!b.days){$("#scmsg").textContent="Choose at least one day.";return}
   $("#scmsg").textContent="Saving…";try{SC=await api("/api/schedule",Object.assign({action:"install"},b));schedDraw();$("#scmsg").textContent="Saved."}catch(e){$("#scmsg").textContent=e.message}};
 $("#scremove").onclick=async()=>{if(!confirm("Remove the schedule? Nothing more is sent until you save one again."))return;
   try{SC=await api("/api/schedule",{action:"remove"});schedDraw();$("#scmsg").textContent="Removed."}catch(e){$("#scmsg").textContent=e.message}};
 $("#scnow").onclick=async()=>{const b=schedBody(),p=SC.presets.find(x=>x.id==b.preset)||{tests:0},n=+b.count?Math.min(+b.count,p.tests):p.tests;
-  if(!confirm(`Send ${n} prompts now${b.mode=="proxy"&&SC.proxy_apps.length?" through the model (uses provider credit)":" to the Detection API (scan only)"}?`))return;
+  if(!confirm(`Send ${n} prompts now${b.mode=="proxy"&&SC.proxy_apps.length?" through the model (uses provider credit)":" to the Detection API (scan only)"}${b.policy!="keep"?", after switching the policy to "+PLABEL[b.policy]+(b.restore?" (put back afterwards)":" (left there)"):""}?`))return;
   if(S.job){$("#scmsg").textContent="A run is already going. Wait for it to finish, or press Stop.";return}
   try{const r=await api("/api/schedule",Object.assign({action:"run"},b));
     // the same job the Run button makes: close the dialog so the Results table is in view as it fills
     SCHED.mine=Date.now();S.job={id:r.id,total:r.total||n,got:0};$("#run").disabled=true;$("#stop").disabled=false;$("#schedmodal").classList.remove("on");
-    note("");poll()}
+    note(b.policy!="keep"?esc(r.message):"",true);SCHED.pol=b.policy!="keep";poll()}
   catch(e){$("#scmsg").textContent=e.message}};
 api("/api/schedule").then(r=>{SC=r;schedLine()}).catch(()=>{});
 /* A run the computer's scheduler started (another process) writes its results to a file; the console reads it and
@@ -968,6 +975,7 @@ async function poll(){
     if(j.results.length)drawRows();
     if(first&&first.status=="ERROR"){note(`<b>First test failed:</b> ${esc(first.error)}<br><b>Fix:</b> ${esc(first.fix)}`+(/Detection API HTTP (401|403)|no detection key|no proxy key/.test(first.error)?` <button class="primary" style="margin-left:8px;padding:4px 12px" onclick="runRepair()">Repair setup</button>`:""));checkHealth()}
     if(j.done){S.job=null;$("#run").disabled=false;$("#stop").disabled=true;
+      if(SCHED.pol){SCHED.pol=false;note(j.summary?"Done: "+esc(j.summary)+".":"",!/NOT /.test(j.summary||""));loadPolicy()}
       if($("#notice").style.display!="block")note(`Done. Dashboards update in 10–15 minutes: <a href="${esc(S.console)}" target="_blank">open Insights</a>.`,true);return}
   }catch(e){note(esc(e.message))}
   setTimeout(poll,700);

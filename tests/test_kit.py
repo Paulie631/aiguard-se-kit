@@ -1234,7 +1234,8 @@ def test_timed_schedule_mac_windows_cron(env, monkeypatch, tmp_path):
     assert plist["StartCalendarInterval"] == [{"Hour": 8, "Minute": 0, "Weekday": 1}, {"Hour": 13, "Minute": 30, "Weekday": 1},
                                               {"Hour": 8, "Minute": 0, "Weekday": 3}, {"Hour": 13, "Minute": 30, "Weekday": 3}]
     saved = kit.load_cfg()["schedule"]
-    assert saved == {"at": ["08:00", "13:30"], "days": ["mon", "wed"], "preset": "everything", "mode": "proxy", "count": 5}
+    assert saved == {"at": ["08:00", "13:30"], "days": ["mon", "wed"], "preset": "everything", "mode": "proxy", "count": 5,
+                     "policy": "", "restore": True}
     assert "5 tests from 'everything' at 08:00, 13:30 on Mon, Wed, through the model" == kit.schedule_text(saved)
     # re-installing with no options (what `install` does to re-point it) keeps the timed settings
     kit.ARGS[:] = ["schedule", "install"]
@@ -1350,3 +1351,48 @@ def test_scheduled_run_detect_mode_never_calls_the_model(env):
     assert len(res) == 4 and {r["mode"] for r in res} == {"detect"} and set(users) == {"jane@acme.com"}
     st = kit.schedule_settings("trickle", {"at": "9", "days": "mon", "preset": "random", "mode": "detect"})
     assert st["mode"] == "detect" and kit.schedule_text(st).endswith("scan only")
+
+
+def test_scheduled_run_switches_the_policy_and_puts_it_back(env, capsys):
+    kit, t = env("run", "--scheduled", "--yes")
+    kit.save_credentials(kit.load_cfg(), "acme", "cid", "sec")
+    cfg = kit.load_cfg()
+    kit.setup_apply(t, cfg, kit.default_answers(kit.tenant_facts(t, cfg)), lambda *a: None)
+    cfg = kit.load_cfg()
+    waits, during = [], []
+    kit.time.sleep = waits.append
+    kit.das_scan = lambda key, text, direction="IN", user=None, timeout=60, trace=None: (
+        during.append(kit.policy_mode(t, kit.load_cfg())[0]) or {"action": "BLOCK", "detectorResponses": {}}, 5)
+    assert kit.policy_mode(t, cfg)[0] == "monitor"
+    # settings: the default leaves the policy alone; a profile or alias is accepted, anything else refused
+    base = {"at": "08:00", "days": "mon", "preset": "random", "count": "3", "mode": "detect"}
+    assert kit.schedule_settings("trickle", base)["policy"] == ""
+    st = kit.schedule_settings("trickle", dict(base, policy="block", restore=True))
+    assert st["policy"] == "attacks" and st["restore"] and "Block attacks (put back afterwards)" in kit.schedule_text(st)
+    with pytest.raises(kit.KitError, match="--policy"):
+        kit.schedule_settings("trickle", dict(base, policy="nope"))
+    cfg["schedule"] = st
+    kit.save_cfg(cfg)
+    kit.cmd_run()
+    out = capsys.readouterr().out
+    assert set(during) == {"attacks"} and len(during) == 3 and kit.SCHEDULE_POLICY_WAIT in waits
+    assert kit.policy_mode(t, kit.load_cfg())[0] == "monitor"                  # back where it was
+    assert "policy on Block attacks, put back to Monitor" in out
+    assert "put back to Monitor" in kit.scheduled_results()["summary"]
+    # left there when asked; already there means no wait and nothing to put back
+    cfg = kit.load_cfg()
+    cfg["schedule"] = dict(st, policy="data", restore=False)
+    kit.save_cfg(cfg)
+    kit.cmd_run()
+    assert kit.policy_mode(t, kit.load_cfg())[0] == "data" and "left there" in capsys.readouterr().out
+    waits.clear()
+    kit.cmd_run()
+    assert "policy already on Block attacks + data" in capsys.readouterr().out and kit.SCHEDULE_POLICY_WAIT not in waits
+    # a policy that can't be switched doesn't stop the traffic, and the summary says so
+    kit.connect = lambda cfg: (_ for _ in ()).throw(kit.KitError("invalid_client"))
+    cfg = kit.load_cfg()
+    cfg["schedule"] = dict(st, policy="everything")
+    kit.save_cfg(cfg)
+    during.clear()
+    kit.cmd_run()
+    assert len(during) == 3 and "policy NOT switched to Block everything" in capsys.readouterr().out

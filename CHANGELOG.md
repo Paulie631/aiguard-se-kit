@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.45
+- **Scheduled tests can choose the policy.** **Policy** in the Schedule dialog (or `schedule install --policy
+  monitor|attacks|data|everything`) switches the kit's demo policy before each run and waits for it to apply, so a
+  scheduled run can show blocks instead of only detections. The policy goes back to what it was when the run ends,
+  a custom policy included, unless you untick that (`--keep-switched`). The default still leaves the policy alone.
+  The run's summary and log line say what the policy was on and whether it went back.
+
 ## 1.8.44
 - **Pick test users from the tenant.** **Find users in the tenant** in the Test users dialog (or `./aiguard-kit users
   find`) reads the tenant's users from ZIdentity and the ZIA user list, read-only, and shows them with name and

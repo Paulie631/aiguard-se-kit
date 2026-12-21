@@ -15,6 +15,7 @@
   ./aiguard-kit schedule install|remove|status [--every 60] [--count 12]
                            keep dashboards fresh with a small batch every N minutes (scan only)
   ./aiguard-kit schedule install --at 08:00,13:00 [--days mon-fri] [--preset everything] [--count N]
+                           [--policy keep|monitor|attacks|data|everything] [--keep-switched]
                            run a preset or pack at set times, through the model (--mode detect: scan only)
   ./aiguard-kit users [find | set a@x.com,b@x.com | reset]   the user names sent with each test (labels only);
                            find lists the tenant's own users to choose from
@@ -65,7 +66,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.8.44"
+VERSION = "1.8.45"
 HERE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LAUNCHER = ".\\aiguard-kit.cmd" if WINDOWS else "./aiguard-kit"
@@ -102,7 +103,7 @@ FORCE = "--force" in ARGS
 VERBOSE = "--verbose" in ARGS or "-v" in ARGS
 VALUE_OPTS = ("--prefix", "--preset", "--mode", "--rounds", "--tests", "--port", "--profile", "--count", "--every",
               "--user", "--types", "--domain", "--via", "--zcc-url", "--out", "--region", "--client-id", "--host",
-              "--hours", "--edition", "--days", "--scene", "--at")
+              "--hours", "--edition", "--days", "--scene", "--at", "--policy")
 
 
 def opt(name, default=None):
@@ -1390,6 +1391,43 @@ def parse_times(text):
     return sorted(out)
 
 
+POLICY_SHORT = {"monitor": "Monitor", "attacks": "Block attacks", "data": "Block attacks + data",
+                "everything": "Block everything"}
+SCHEDULE_POLICY_WAIT = 35   # seconds a policy change needs before scans follow it
+
+
+def schedule_policy(cfg, target, say=print):
+    """Before a scheduled run: switch the kit's demo policy to the chosen profile and wait for it to apply.
+    -> (what to say in the run's summary, a function that puts the policy back or None)."""
+    try:
+        t = connect(cfg)
+        pid = cfg.get("state", {}).get("policy_id")
+        before = t.call("policies", "get_policy", pid) if pid else None
+        was, name, _ = policy_mode(t, cfg)
+        if was == target:
+            return f"policy already on {POLICY_SHORT[target]}", None
+        policy_mode(t, cfg, target)
+    except Exception as e:
+        activity("policy", f"Scheduled run couldn't switch the policy: {e}", "error")
+        return f"policy NOT switched to {POLICY_SHORT[target]} ({str(e)[:120]})", None
+    activity("policy", f"Scheduled run switched the policy to {target}", "ok")
+    say(f"Policy switched to {POLICY_SHORT[target]}; waiting {SCHEDULE_POLICY_WAIT} seconds for it to apply.")
+    time.sleep(SCHEDULE_POLICY_WAIT)
+
+    def back():
+        try:
+            body = {k: v for k, v in before.items() if k not in ("id", "createTimeMillis", "updateTimeMillis")}
+            t.call("policies", "update_policy", pid, **body)
+            cfg["state"]["policy_mode"] = was
+            save_cfg(cfg)
+            activity("policy", f"Scheduled run put the policy back to {was}", "ok")
+            return f"put back to {POLICY_SHORT.get(was, was)}"
+        except Exception as e:
+            activity("policy", f"Scheduled run couldn't put the policy back: {e}", "error")
+            return f"NOT put back to {POLICY_SHORT.get(was, was)} ({str(e)[:120]})"
+    return f"policy on {POLICY_SHORT[target]}", back
+
+
 def schedule_settings(job, src=None):
     """The job's settings from the command line (or a dict from the console), over what's saved, over the defaults.
     A schedule is either timed ("at" + "days": a chosen preset, sent to the model) or the older every-N-minutes."""
@@ -1409,7 +1447,14 @@ def schedule_settings(job, src=None):
         raise KitError("--mode is proxy (through the model) or detect (scan only).")
     count = get("count")
     count = int(count) if count not in (None, "") else (saved.get("count") if get("preset") is None else 0)
-    return {"at": parse_times(at if at is not None else ",".join(saved.get("at", []))),
+    policy = get("policy")
+    policy = saved.get("policy", "") if policy is None else ALIASES.get(policy, policy)
+    policy = "" if policy in ("keep", "none") else policy
+    if policy and policy not in PROFILES:
+        raise KitError("--policy is keep (leave the policy as it is), " + ", ".join(PROFILES) + ".")
+    restore = get("restore") if src is not None else (False if "--keep-switched" in ARGS else None)
+    restore = saved.get("restore", True) if restore is None else bool(restore)
+    return {"policy": policy, "restore": restore, "at": parse_times(at if at is not None else ",".join(saved.get("at", []))),
             "days": parse_days(get("days") or ",".join(saved.get("days", [])) or "weekdays"),
             "preset": preset, "mode": mode, "count": max(0, int(count or 0))}
 
@@ -1433,6 +1478,7 @@ def schedule_state():
                for p in lib["presets"]],
             "proxy_apps": [{"name": n.split(": ", 1)[-1], "model": a.get("model")} for n, a in apps.items()
                            if a.get("proxy_cred_id") and kc_has(f"{n}:proxy")],
+            "policies": [{"id": k, "name": v} for k, v in POLICY_SHORT.items()],
             "set_up": bool(apps), "last": last, "log": str(log_file), "days": DAY_NAMES,
             "max_tokens": SCHEDULED_MAX_TOKENS}
 
@@ -1444,7 +1490,9 @@ def schedule_text(st, spec=None):
         what = "a random batch" if st["preset"] == "random" else f"'{st['preset']}'"
         n = f"{st['count']} tests from " if st.get("count") else ""
         return (f"{n}{what} at {', '.join(st['at'])} on {d}, "
-                + ("through the model" if st.get("mode") == "proxy" else "scan only"))
+                + ("through the model" if st.get("mode") == "proxy" else "scan only")
+                + (f", with the policy on {POLICY_SHORT[st['policy']]}"
+                   + (" (put back afterwards)" if st.get("restore", True) else " (left there)") if st.get("policy") else ""))
     return f"{st['count']} {(spec or SCHEDULE_JOBS['trickle'])['what']} every {st['every']} minutes"
 
 
@@ -3156,10 +3204,27 @@ def scheduled_run(cfg, lib, st=None, sink=None, stop=None, planned=None):
         CFG_DIR.mkdir(parents=True, exist_ok=True)
         out = open(_sched_results_file(), "w", encoding="utf-8")
         out.write(json.dumps({"run": f"{int(time.time())}-{os.getpid()}", "at": time.strftime("%Y-%m-%d %H:%M"),
-                              "started": time.time(), "preset": preset, "total": len(tests)}) + "\n")
+                              "started": time.time(), "preset": preset, "total": len(tests),
+                              "policy": st.get("policy", "")}) + "\n")
         out.flush()
     except OSError:
         out = None
+    pol_note, pol_back = "", None
+    if st.get("policy") and tests:
+        pol_note, pol_back = schedule_policy(cfg, st["policy"], say=lambda m: None)
+    res = []
+    try:
+        res = _scheduled_send(cfg, tests, mode, proxied, apps, users, sink, stop, out)
+    finally:   # the policy goes back even when the run stops early or fails
+        if pol_back and st.get("restore", True):
+            pol_note += ", " + pol_back()
+        elif pol_back:
+            pol_note += ", left there"
+    return _scheduled_report(res, out, preset, mode, proxied, sink, pol_note)
+
+
+def _scheduled_send(cfg, tests, mode, proxied, apps, users, sink, stop, out):
+    import random
     res = []
     for i, t in enumerate(tests):
         if stop and stop():
@@ -3178,6 +3243,10 @@ def scheduled_run(cfg, lib, st=None, sink=None, stop=None, planned=None):
             except (OSError, ValueError):
                 out = None
         time.sleep(0.15)
+    return res
+
+
+def _scheduled_report(res, out, preset, mode, proxied, sink, pol_note):
     errs = [r for r in res if r["status"] == "ERROR"]
     sent_model = sum(1 for r in res if r["mode"] == "proxy")
     blocked = sum(1 for r in res if r.get("action") == "BLOCK")
@@ -3185,13 +3254,15 @@ def scheduled_run(cfg, lib, st=None, sink=None, stop=None, planned=None):
     if out:
         try:
             out.write(json.dumps({"done": True, "summary": f"{len(res)} sent, {sent_model} through the model, "
-                                  f"{blocked} blocked, {len(errs)} error{'s' if len(errs) != 1 else ''}"}) + "\n")
+                                  f"{blocked} blocked, {len(errs)} error{'s' if len(errs) != 1 else ''}"
+                                  + (f"; {pol_note}" if pol_note else "")}) + "\n")
             out.close()
         except (OSError, ValueError):
             pass
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} scheduled profile={PROFILE} preset={preset} sent={len(res)} "
           f"model={sent_model} scan={len(res) - sent_model} blocked={blocked} errors={len(errs)} "
           f"detectors={','.join(dets)}"
+          + (f" policy={pol_note!r}" if pol_note else "")
           + ("" if proxied or mode != "proxy" else " note='no app has a proxy key, so every test was scan-only'")
           + (f" first_error={errs[0]['error'][:160]!r}" if errs else ""))
     if errs and len(errs) == len(res) and not sink:
@@ -3569,7 +3640,8 @@ def cmd_gui():
                 since = int(q.get("since", 0))
                 return self._send(200, {"done": j["done"], "total": j["total"], "results": j["results"][since:],
                                         "verify": j.get("verify"), "error": j.get("error"), "help": j.get("help"),
-                                        "plan": j.get("plan"), "notes": j.get("notes")})
+                                        "plan": j.get("plan"), "notes": j.get("notes"),
+                                        "summary": j.get("summary")})
             if path == "/api/setup/state":
                 c = load_cfg()
                 return self._send(200, {"vanity": c.get("vanity_domain", ""), "client_id": mask(c.get("client_id", "")),
@@ -3831,6 +3903,7 @@ def cmd_gui():
                             try:
                                 scheduled_run(c, lib, st, sink=job["results"].append, stop=lambda: job["stop"],
                                               planned=planned)
+                                job["summary"] = scheduled_results().get("summary", "")
                             except SystemExit:
                                 pass
                             except Exception as e:
@@ -3842,7 +3915,10 @@ def cmd_gui():
                         threading.Thread(target=once, daemon=True).start()
                         ready.wait(10)
                         return self._send(200, {"id": jid, "total": job["total"],
-                                                "message": "Sending it now. Results fill in below as they come back."})
+                                                "message": (f"Switching the policy to {POLICY_SHORT[st['policy']]} first "
+                                                            f"(about {SCHEDULE_POLICY_WAIT} seconds), then sending. "
+                                                            if st.get("policy") else "Sending it now. ")
+                                                + "Results fill in below as they come back."})
                     msg = schedule_apply("trickle", action, body if action == "install" else None)
                     activity("schedule", f"Schedule {action}: {msg}", "ok")
                     return self._send(200, dict(schedule_state(), message=msg))
