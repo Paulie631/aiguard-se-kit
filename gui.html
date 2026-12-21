@@ -837,8 +837,29 @@ $("#scremove").onclick=async()=>{if(!confirm("Remove the schedule? Nothing more 
   try{SC=await api("/api/schedule",{action:"remove"});schedDraw();$("#scmsg").textContent="Removed."}catch(e){$("#scmsg").textContent=e.message}};
 $("#scnow").onclick=async()=>{const b=schedBody(),p=SC.presets.find(x=>x.id==b.preset)||{tests:0},n=+b.count?Math.min(+b.count,p.tests):p.tests;
   if(!confirm(`Send ${n} prompts now${SC.proxy_apps.length?" through the model (uses provider credit)":""}?`))return;
-  try{const r=await api("/api/schedule",Object.assign({action:"run"},b));$("#scmsg").textContent=r.message}catch(e){$("#scmsg").textContent=e.message}};
+  if(S.job){$("#scmsg").textContent="A run is already going. Wait for it to finish, or press Stop.";return}
+  try{const r=await api("/api/schedule",Object.assign({action:"run"},b));
+    // the same job the Run button makes: close the dialog so the Results table is in view as it fills
+    SCHED.mine=Date.now();S.job={id:r.id,total:r.total||n,got:0};$("#run").disabled=true;$("#stop").disabled=false;$("#schedmodal").classList.remove("on");
+    note("");poll()}
+  catch(e){$("#scmsg").textContent=e.message}};
 api("/api/schedule").then(r=>{SC=r;schedLine()}).catch(()=>{});
+/* A run the computer's scheduler started (another process) writes its results to a file; the console reads it and
+   adds the rows to Results as they arrive. Opening the console after a run shows that run if it was in the last
+   12 hours. A run started here with "Run it once now" is already shown by the job, so it's skipped. */
+const SCHED={run:null,got:0,mine:0};
+async function schedWatch(){let j;try{j=await api(`/api/schedule/results?run=${encodeURIComponent(SCHED.run||"")}&since=${SCHED.got}`)}catch(e){return setTimeout(schedWatch,30000)}
+  if(j.run&&j.run!=SCHED.run){const mine=!!SCHED.mine&&Math.abs((j.started||0)*1000-SCHED.mine)<20000;SCHED.mine=0;
+    const fresh=Date.now()/1000-(j.started||0)<12*3600;
+    SCHED.run=j.run;SCHED.got=0;SCHED.skip=mine||!fresh;SCHED.said=false;
+    if(!SCHED.skip&&SCHED.got<j.got)j=await api(`/api/schedule/results?run=${encodeURIComponent(j.run)}&since=0`).catch(()=>j)}
+  if(j.run&&!SCHED.skip){
+    if(j.results.length){S.results.push(...j.results);SCHED.got+=j.results.length;drawRows()}
+    if(!S.job&&(j.results.length||(j.done&&!SCHED.said))){SCHED.said=j.done;
+      note(j.done?`Scheduled run at ${esc(j.at.slice(11))} (${esc(j.preset)}): ${esc(j.summary||SCHED.got+" sent")}. Its rows are in Results, marked with a clock.`:`Scheduled run in progress (${esc(j.preset)}): ${SCHED.got} of ${j.total}.`,true)}}
+  else if(j.run)SCHED.got=j.got||0;
+  setTimeout(schedWatch,j.run&&!j.done&&!SCHED.skip?2000:20000)}
+schedWatch();
 $("#pmapply").onclick=async()=>{$("#pmmsg").textContent="Applying…";
   if(await setPolicy({prompt:[...PM.prompt],response:[...PM.response],pii_regulated_only:$("#pmreg").checked})){$("#pmmsg").textContent="Applied. Allow about 30 seconds.";setTimeout(()=>$("#polmodal").classList.remove("on"),900)}
   else $("#pmmsg").textContent="Couldn't apply; see the message above."};
@@ -875,7 +896,7 @@ function rowHTML(r,i){
   const body=r.status=="ERROR"?`<span class="muted">${esc(String(r.error).slice(0,120))}</span>`
     :r.mode=="proxy"?`${chips(r,$("#gaps").checked)}<div class="muted" style="font-size:12.5px;margin-top:3px">${r.action=="BLOCK"?"⛔ "+esc(blockMsg(r.reply)):"↩ "+esc((r.reply||"").slice(0,110))}</div>${rc?`<div style="margin-top:3px"><span class="lbl">reply:</span> ${rc}</div>`:""}`
     :chips(r,$("#gaps").checked)||'<span class="muted">none</span>';
-  return `<tr class="r" data-i="${i}"><td class="muted">${r.ts}</td><td>${esc(r.name)}<div class="muted" style="font-size:12px">${esc(r.category)}</div></td><td><span class="dir">${r.direction}</span></td><td>${esc((r.user||"").split("@")[0])}</td><td>${esc((r.app||"").split(": ").pop())}</td><td><span class="badge ${act}">${act}</span></td><td>${body}</td><td class="muted" style="text-align:right">${r.latency_ms??""}</td></tr>`;
+  return `<tr class="r" data-i="${i}"><td class="muted">${r.ts}${r.sched?' <span title="Sent by the schedule">⏱</span>':""}</td><td>${esc(r.name)}<div class="muted" style="font-size:12px">${esc(r.category)}</div></td><td><span class="dir">${r.direction}</span></td><td>${esc((r.user||"").split("@")[0])}</td><td>${esc((r.app||"").split(": ").pop())}</td><td><span class="badge ${act}">${act}</span></td><td>${body}</td><td class="muted" style="text-align:right">${r.latency_ms??""}</td></tr>`;
 }
 function drawRows(){
   const tb=$("#rows");

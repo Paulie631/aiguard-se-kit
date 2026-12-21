@@ -110,7 +110,7 @@ Two kinds of schedule, one at a time per profile:
 | How | Detection API, free | Through the model (LLM proxy), using provider credit; replies capped at 120 tokens |
 | Set up | `./aiguard-kit schedule install [--every 60] [--count 12]` | **Schedule…** on the Test runner tab, or `./aiguard-kit schedule install --at 08:00,13:00 --days mon-fri --preset pack-healthcare [--count 10]` |
 
-For set times: prompts rotate across the apps that have a proxy key. Tests of a model's reply (OUT), and everything when no app has a proxy key, are scanned with the Detection API instead. `--mode detect` makes a timed schedule scan-only. Times use the 24-hour clock in this computer's time zone, up to 8 a day; days are `mon-fri`, `mon,wed,fri`, `daily` and so on. **Run it once now** in the dialog sends it straight away.
+For set times: prompts rotate across the apps that have a proxy key. Tests of a model's reply (OUT), and everything when no app has a proxy key, are scanned with the Detection API instead. `--mode detect` makes a timed schedule scan-only. Times use the 24-hour clock in this computer's time zone, up to 8 a day; days are `mon-fri`, `mon,wed,fri`, `daily` and so on. **Run it once now** in the dialog sends it straight away and fills the Results table as each prompt comes back. A run the scheduler starts shows there too: the console adds its rows (marked ⏱) while it's open, and on opening shows the last run from the past 12 hours.
 
 It uses launchd (Mac), Task Scheduler (Windows) or cron (Linux), runs while you're signed in, and logs one line per run to `~/.aiguard-se-kit/trickle.log`. Installing one kind replaces the other.
 

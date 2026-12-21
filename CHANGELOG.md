@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.42
+- **Scheduled runs show in the console's Results.** **Run it once now** closes the dialog and fills the Results table
+  as each prompt comes back, with the progress bar and Stop, like Run selected. A run the computer's scheduler starts
+  shows too: the console adds its rows (marked ⏱) while it's open, with a line saying how many were sent, went
+  through the model, were blocked or failed. Open the console after a run and it shows that run if it was in the
+  last 12 hours. Dashboard coverage, the report and CSV include these rows.
+
 ## 1.8.41
 - **Schedule tests for set days and times.** **Schedule…** on the Test runner tab (or `schedule install --at 08:00,13:00
   --days mon-fri --preset <id> [--count N]`) runs a preset, an industry pack, an imported pack or a random batch at up

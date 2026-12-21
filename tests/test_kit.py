@@ -1298,7 +1298,17 @@ def test_scheduled_run_goes_through_the_model(env, capsys):
     assert {c[1] for c in chats} == {kit.SCHEDULED_MAX_TOKENS} and kit._PROXY_MAX_TOKENS is None
     assert len(scans) == len(tests) - n_in and set(scans) <= {"OUT"}           # reply tests are scanned
     assert f"scheduled profile=default preset={preset} sent={len(tests)} model={n_in}" in out and "errors=0" in out
+    # the run is in the file the console reads: every result, no request trace, then a summary
+    got = kit.scheduled_results()
+    assert got["done"] and got["preset"] == preset and got["total"] == len(tests) == len(got["results"]) == got["got"]
+    assert all(r["sched"] and "exchange" not in r for r in got["results"]) and f"{len(tests)} sent, {n_in} through the model" in got["summary"]
+    assert len(kit.scheduled_results(got["run"], since=len(tests) - 2)["results"]) == 2
+    assert len(kit.scheduled_results("another-run", since=5)["results"]) == len(tests)     # a new run starts from 0
     chats.clear()
+    seen, planned = [], []
+    res = kit.scheduled_run(cfg, lib, {"preset": "random", "mode": "proxy", "count": 3}, sink=seen.append,
+                            stop=lambda: len(seen) >= 2, planned=planned.append)
+    assert planned == [3] and len(res) == len(seen) == 2 and kit.scheduled_results()["got"] == 2   # stopped early
     res = kit.scheduled_run(cfg, lib, {"preset": "random", "mode": "proxy", "count": 3})
     assert len(res) == 3
     st = kit.schedule_state()

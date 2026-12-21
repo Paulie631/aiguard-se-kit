@@ -63,7 +63,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.8.41"
+VERSION = "1.8.42"
 HERE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LAUNCHER = ".\\aiguard-kit.cmd" if WINDOWS else "./aiguard-kit"
@@ -3036,9 +3036,33 @@ def cmd_run():
 SCHEDULED_MAX_TOKENS = 120   # a scheduled prompt only needs to reach the model; a short reply keeps the cost down
 
 
-def scheduled_run(cfg, lib, st=None):
+def _sched_results_file():
+    return CFG_DIR / "scheduled-results.jsonl"
+
+
+def scheduled_results(run=None, since=0):
+    """The latest scheduled run, as the console shows it: a header line, then one line per result as it finishes.
+    since counts results already seen of run; another run starts again from 0."""
+    try:
+        lines = [json.loads(x) for x in _sched_results_file().read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError):
+        return {"run": None, "results": [], "done": True}
+    head_ = next((x for x in lines if x.get("run")), None)
+    if not head_:
+        return {"run": None, "results": [], "done": True}
+    rows = [x["r"] for x in lines if "r" in x]
+    tail = next((x for x in reversed(lines) if x.get("done")), None)
+    # a run that stopped without its last line (the computer slept, the process was killed) is over after 10 minutes
+    stale = time.time() - _sched_results_file().stat().st_mtime > 600
+    return dict(head_, results=rows[(since if run == head_["run"] else 0):], got=len(rows),
+                done=bool(tail) or stale, summary=(tail or {}).get("summary", ""))
+
+
+def scheduled_run(cfg, lib, st=None, sink=None, stop=None, planned=None):
     """What a timed schedule sends: the saved preset (or a random batch), through the model where it can. Tests of
-    a model's reply, and apps without a proxy key, are scanned with the Detection API instead. One log line."""
+    a model's reply, and apps without a proxy key, are scanned with the Detection API instead. One log line, and
+    every result goes to a file the console reads, so a run shows in its Results whoever started it.
+    sink: called with each result (the console's own run); stop: returns True to end early."""
     import random
     st = st or cfg.get("schedule") or {}
     preset, mode, count = st.get("preset", "everything"), st.get("mode", "proxy"), int(st.get("count") or 0)
@@ -3049,22 +3073,52 @@ def scheduled_run(cfg, lib, st=None):
         tests = random.sample(tests, count)
     apps, users = cfg["state"]["apps"], lib["users"]
     proxied = [n for n, a in apps.items() if a.get("proxy_cred_id") and kc_has(f"{n}:proxy")]
+    if planned is not None:
+        planned(len(tests))
+    out = None
+    try:   # the console reads this file; a run never fails because it can't be written
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        out = open(_sched_results_file(), "w", encoding="utf-8")
+        out.write(json.dumps({"run": f"{int(time.time())}-{os.getpid()}", "at": time.strftime("%Y-%m-%d %H:%M"),
+                              "started": time.time(), "preset": preset, "total": len(tests)}) + "\n")
+        out.flush()
+    except OSError:
+        out = None
     res = []
     for i, t in enumerate(tests):
+        if stop and stop():
+            break
         via_model = mode == "proxy" and proxied and t.get("direction", "IN") == "IN"
         app = proxied[i % len(proxied)] if via_model else random.choice(list(apps))
-        res.append(_scheduled_one(cfg, t, app, random.choice(users), "proxy" if via_model else "detect"))
+        r = _scheduled_one(cfg, t, app, random.choice(users), "proxy" if via_model else "detect")
+        r["sched"] = True
+        res.append(r)
+        if sink:
+            sink(r)
+        if out:
+            try:   # the request/response trace stays out: it's large, and the Logs tab has it
+                out.write(json.dumps({"r": {k: v for k, v in r.items() if k != "exchange"}}, default=str) + "\n")
+                out.flush()
+            except (OSError, ValueError):
+                out = None
         time.sleep(0.15)
     errs = [r for r in res if r["status"] == "ERROR"]
     sent_model = sum(1 for r in res if r["mode"] == "proxy")
     blocked = sum(1 for r in res if r.get("action") == "BLOCK")
     dets = sorted({d for r in res for d in r["detectors"]})
+    if out:
+        try:
+            out.write(json.dumps({"done": True, "summary": f"{len(res)} sent, {sent_model} through the model, "
+                                  f"{blocked} blocked, {len(errs)} error{'s' if len(errs) != 1 else ''}"}) + "\n")
+            out.close()
+        except (OSError, ValueError):
+            pass
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} scheduled profile={PROFILE} preset={preset} sent={len(res)} "
           f"model={sent_model} scan={len(res) - sent_model} blocked={blocked} errors={len(errs)} "
           f"detectors={','.join(dets)}"
           + ("" if proxied or mode != "proxy" else " note='no app has a proxy key, so every test was scan-only'")
           + (f" first_error={errs[0]['error'][:160]!r}" if errs else ""))
-    if errs and len(errs) == len(res):
+    if errs and len(errs) == len(res) and not sink:
         sys.exit(1)
     return res
 
@@ -3358,6 +3412,9 @@ def cmd_gui():
                 return self._send(200, update_status(force="force=1" in self.path))
             if path == "/api/schedule":
                 return self._send(200, schedule_state())
+            if path == "/api/schedule/results":
+                q = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1:] or [""])[0].split("&") if "=" in x)
+                return self._send(200, scheduled_results(q.get("run"), int(q.get("since") or 0)))
             if path == "/api/health":
                 c = load_cfg()
                 try:
@@ -3678,15 +3735,31 @@ def cmd_gui():
                     if action == "run":   # send it once now, in the background, the way the scheduler will
                         st = schedule_settings("trickle", dict(body, at=body.get("at") or "08:00"))
 
+                        # a job like Run selected, so the console's Results fill in as each prompt comes back
+                        jid = uuid.uuid4().hex[:8]
+                        job = JOBS[jid] = {"done": False, "stop": False, "total": 0, "results": []}
+                        ready = threading.Event()
+
+                        def planned(n):
+                            job["total"] = n
+                            ready.set()
+
                         def once():
                             try:
-                                scheduled_run(c, lib, st)
+                                scheduled_run(c, lib, st, sink=job["results"].append, stop=lambda: job["stop"],
+                                              planned=planned)
                             except SystemExit:
                                 pass
                             except Exception as e:
+                                job["error"] = str(e)
                                 activity("schedule", f"Scheduled run failed: {e}", "error")
+                            finally:
+                                job["done"] = True
+                                ready.set()
                         threading.Thread(target=once, daemon=True).start()
-                        return self._send(200, {"message": "Sending it now. Results show in Logs and in AI Guard Insights."})
+                        ready.wait(10)
+                        return self._send(200, {"id": jid, "total": job["total"],
+                                                "message": "Sending it now. Results fill in below as they come back."})
                     msg = schedule_apply("trickle", action, body if action == "install" else None)
                     activity("schedule", f"Schedule {action}: {msg}", "ok")
                     return self._send(200, dict(schedule_state(), message=msg))
