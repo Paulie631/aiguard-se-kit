@@ -102,7 +102,7 @@ Nothing is created for Bedrock unless you choose a credential. Requests go to th
 
 ## Your own test users
 
-Tests are sent as alice, bob, carol, dave and erin at `acme-demo.com`. To use your own names, such as people in your demo tenant: **Change…** next to Users on the Test runner tab, or `./aiguard-kit users set jane@acme.com,raj@acme.com` (`users reset` goes back). Up to 25, saved per profile, used by the Test runner, guided demos and schedules. They're labels on AI Guard's Users tab and in its logs: the kit doesn't create or look up users in the tenant.
+Tests are sent as alice, bob, carol, dave and erin at `acme-demo.com`. To use your own names, such as people in your demo tenant: **Change…** next to Users on the Test runner tab, then **Find users in the tenant** to tick people from the tenant's own user list (ZIdentity, then ZIA), or type addresses. From the terminal: `./aiguard-kit users find`, then `users set jane@acme.com,raj@acme.com` (`users reset` goes back). Finding users needs the API client to have view access to users in ZIdentity or Internet & SaaS; typing addresses needs nothing. Up to 25, saved per profile, used by the Test runner, guided demos and schedules. They're labels on AI Guard's Users tab and in its logs: the kit doesn't create or look up users in the tenant.
 
 ## Scheduled tests
 

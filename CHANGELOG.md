@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.44
+- **Pick test users from the tenant.** **Find users in the tenant** in the Test users dialog (or `./aiguard-kit users
+  find`) reads the tenant's users from ZIdentity and the ZIA user list, read-only, and shows them with name and
+  department and a filter. Tick the ones to send tests as, **Add selected**, **Save**. Zscaler staff accounts are
+  left out. If the API client can't list users, the dialog says which access to add; typing addresses still works.
+
 ## 1.8.43
 - **Use your own test users.** **Change…** next to Users on the Test runner tab (or `./aiguard-kit users set
   a@x.com,b@x.com`) replaces alice, bob and the rest with up to 25 email addresses of your own, saved per profile and

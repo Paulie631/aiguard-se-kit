@@ -1862,3 +1862,24 @@ def test_cloud_name_covers_every_zscaler_cloud(zenv):
         assert z.cloud_name(fake) == want, email
     fake.db["users"] = [{"id": 1, "email": "someone@example.com"}]
     assert z.cloud_name(fake) is None
+
+
+def test_find_tenant_users(zenv):
+    kit, z, fake = zenv("users", "find")
+    fake.zid_users.append({"id": "zu-3", "loginName": "Jane.Doe@pyite.buzz", "primaryEmail": "jane.doe@pyite.buzz",
+                           "displayName": "Jane Doe", "department": {"name": "Marketing"}})
+    fake.zid_users.append({"id": "zu-4", "loginName": "pilot@paulaiuto.zslogin.net", "primaryEmail": ""})
+    found = kit.find_tenant_users(kit.load_cfg())
+    emails = [u["email"] for u in found["users"]]
+    # ZIdentity and ZIA merged, no duplicates, Zscaler staff left out, ZIdentity-hosted users kept
+    assert emails == ["jane.doe@pyite.buzz", "pilot@paulaiuto.zslogin.net", "traffic.tester@pyite.buzz", "ztest@pyite.buzz"]
+    jane = found["users"][0]
+    assert jane["name"] == "Jane Doe" and jane["department"] == "Marketing" and jane["source"] == "ZIdentity"
+    assert found["problems"] == [] and not [c for c in fake.calls if not str(c[1]).startswith(("list", "get"))]
+    kit.cmd_users()
+
+    class Denied:
+        def call(self, *a, **k):
+            raise kit.KitError("zid.users.list_users failed: 403 Forbidden")
+    with pytest.raises(kit.KitError, match="view access to users"):
+        kit.find_tenant_users(kit.load_cfg(), lambda cfg: Denied())

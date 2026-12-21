@@ -533,8 +533,13 @@ tr.feednew td{animation:feedflash 4s ease-out}
 
 <div class="modal" id="usersmodal"><div class="panel">
   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Test users</h2><button id="uclose">Close</button></div>
-  <p class="muted" style="font-size:13px;margin:8px 0 12px">The user name sent with each test, shown on AI Guard's Users tab and in its logs. Use your own, such as people in your demo tenant: one email address per line, up to 25. They're labels only: the kit doesn't create or look up users in the tenant.</p>
-  <textarea id="utext" rows="8" style="width:100%;font-family:var(--mono,monospace);font-size:13px" spellcheck="false" placeholder="jane.doe@acme.com"></textarea>
+  <p class="muted" style="font-size:13px;margin:8px 0 12px">The user name sent with each test, shown on AI Guard's Users tab and in its logs. Pick people from your tenant, or type addresses: one per line, up to 25. They're labels only: the kit reads the tenant's user list but never creates or changes users.</p>
+  <div class="row" style="gap:10px;margin-bottom:10px"><button id="ufind">Find users in the tenant</button><span class="muted" id="ufindmsg" style="font-size:13px"></span></div>
+  <div id="upick" style="display:none;margin-bottom:12px">
+    <div class="row" style="gap:10px;margin-bottom:6px"><input type="text" id="ufilter" placeholder="Filter by name, email or department" style="flex:1"><button id="uadd" class="primary">Add selected</button></div>
+    <div id="ulist" style="max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px"></div>
+  </div>
+  <textarea id="utext" rows="6" style="width:100%;font-family:var(--mono,monospace);font-size:13px" spellcheck="false" placeholder="jane.doe@acme.com"></textarea>
   <p class="muted" style="font-size:12px;margin:8px 0 0">With real addresses, the test prompts (fake card numbers, jailbreak attempts) show in AI Guard under those names.</p>
   <div class="row" style="gap:10px;margin-top:14px"><button class="primary" id="usave">Save</button><button id="ureset">Use the demo users</button><span class="muted" id="umsg" style="font-size:13px"></span></div>
 </div></div>
@@ -814,9 +819,24 @@ $$("[data-preset]").forEach(b=>b.onclick=()=>openCustom(b.dataset.preset));
 $("#pmclose").onclick=()=>$("#polmodal").classList.remove("on");
 
 /* ---------- Test users: the SE's own names in place of alice, bob and the rest */
-$("#usersedit").onclick=e=>{e.preventDefault();$("#utext").value=S.lib.users.join("\n");$("#umsg").textContent="";$("#usersmodal").classList.add("on")};
+$("#usersedit").onclick=e=>{e.preventDefault();$("#utext").value=S.lib.users.join("\n");$("#umsg").textContent="";$("#ufindmsg").textContent="";$("#usersmodal").classList.add("on")};
 $("#uclose").onclick=()=>$("#usersmodal").classList.remove("on");
 async function usersSave(body){try{const r=await api("/api/users",body);S.lib.users=r.users;S.lib.default_users=r.default_users;refreshRunner();$("#usersmodal").classList.remove("on")}catch(e){$("#umsg").textContent=e.message}}
+let TU=[];const TUSEL=new Set();
+function tuDraw(){const q=$("#ufilter").value.trim().toLowerCase(),have=new Set($("#utext").value.toLowerCase().split(/[\s,;]+/));
+  const rows=TU.filter(u=>!q||(u.email+" "+u.name+" "+u.department).toLowerCase().includes(q));
+  $("#ulist").innerHTML=rows.slice(0,300).map(u=>`<label style="display:flex;gap:8px;align-items:center;padding:3px 0"><input type="checkbox" data-tu="${esc(u.email)}" ${TUSEL.has(u.email)?"checked":""} ${have.has(u.email)?"disabled checked":""}><span>${esc(u.email)}</span><span class="muted">${esc([u.name,u.department].filter(Boolean).join(" · "))}</span></label>`).join("")
+    +(rows.length>300?`<div class="muted">Showing 300 of ${rows.length}: filter to narrow it.</div>`:"")||'<div class="muted">No users match.</div>';
+  $$("[data-tu]").forEach(c=>c.onchange=()=>{c.checked?TUSEL.add(c.dataset.tu):TUSEL.delete(c.dataset.tu)})}
+$("#ufind").onclick=async()=>{$("#ufindmsg").textContent="Reading the tenant's users…";$("#ufind").disabled=true;
+  try{const r=await api("/api/users/tenant");TU=r.users;TUSEL.clear();$("#upick").style.display=TU.length?"":"none";tuDraw();
+    $("#ufindmsg").textContent=TU.length?`${TU.length} users found. Tick the ones to send tests as, then Add selected.`+(r.problems.length?" ("+r.problems.join("; ")+")":""):"The tenant has no users to choose from."}
+  catch(e){$("#ufindmsg").textContent=e.message}
+  $("#ufind").disabled=false};
+$("#ufilter").oninput=tuDraw;
+$("#uadd").onclick=()=>{const cur=$("#utext").value.split(/[\s,;]+/).filter(Boolean),add=[...TUSEL].filter(e=>!cur.includes(e));
+  if(cur.length+add.length>25){$("#umsg").textContent=`That would be ${cur.length+add.length} users; the limit is 25.`;return}
+  $("#utext").value=cur.concat(add).join("\n");TUSEL.clear();tuDraw();$("#umsg").textContent=add.length?`Added ${add.length}. Press Save to use them.`:"Nothing new to add."};
 $("#usave").onclick=()=>usersSave({users:$("#utext").value.split(/[\s,;]+/).filter(Boolean)});
 $("#ureset").onclick=()=>usersSave({reset:true});
 

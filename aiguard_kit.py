@@ -16,7 +16,8 @@
                            keep dashboards fresh with a small batch every N minutes (scan only)
   ./aiguard-kit schedule install --at 08:00,13:00 [--days mon-fri] [--preset everything] [--count N]
                            run a preset or pack at set times, through the model (--mode detect: scan only)
-  ./aiguard-kit users [set a@x.com,b@x.com | reset]   the user names sent with each test (labels only)
+  ./aiguard-kit users [find | set a@x.com,b@x.com | reset]   the user names sent with each test (labels only);
+                           find lists the tenant's own users to choose from
   ./aiguard-kit status     check credentials, tenant objects, the detection API and kit updates
   ./aiguard-kit teardown   delete everything this kit created (objects named with the prefix)
   ./aiguard-kit repair     check this computer's demo setup in the tenant and fix anything missing (--force: rerun)
@@ -64,7 +65,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.8.43"
+VERSION = "1.8.44"
 HERE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LAUNCHER = ".\\aiguard-kit.cmd" if WINDOWS else "./aiguard-kit"
@@ -716,9 +717,29 @@ def set_users(users):
     return load_tests()["users"]
 
 
+def find_tenant_users(cfg, connect=None):
+    """The tenant's users to choose from (read-only). -> {users, problems}; raises KitError with what to do when
+    neither ZIdentity nor ZIA would list them."""
+    z = product("zia")
+    # straight to the API: listing users needs ZIdentity or ZIA user access, not the ZIA policy access connect() checks
+    users, problems = z.tenant_users(connect(cfg) if connect else z.ZiaTenant(cfg))
+    if not users and problems:
+        raise KitError("Couldn't list the tenant's users (" + "; ".join(problems) + "). Give the kit's API client view "
+                       "access to users in ZIdentity (or Internet & SaaS user management), or type the addresses in.")
+    return {"users": users, "problems": problems}
+
+
 def cmd_users():
-    """./aiguard-kit users [set a@x.com,b@x.com | reset]"""
+    """./aiguard-kit users [find | set a@x.com,b@x.com | reset]"""
     head("Test users")
+    if "find" in ARGS:
+        found = find_tenant_users(load_cfg())
+        for u in found["users"]:
+            info(f"{u['email']}" + (f"  {u['name']}" if u["name"] else "") + (f"  ({u['department']})" if u["department"] else ""))
+        ok(f"{len(found['users'])} users in the tenant. Use some: ./aiguard-kit users set a@x.com,b@x.com")
+        for pr in found["problems"]:
+            warn(pr)
+        return
     if "reset" in ARGS:
         set_users([])
         ok("Back to the kit's demo users")
@@ -3467,6 +3488,13 @@ def cmd_gui():
                 return self._send(200, update_status(force="force=1" in self.path))
             if path == "/api/schedule":
                 return self._send(200, schedule_state())
+            if path == "/api/users/tenant":
+                try:
+                    return self._send(200, find_tenant_users(load_cfg()))
+                except KitError as e:
+                    return self._send(400, {"error": str(e)})
+                except Exception as e:
+                    return self._send(400, {"error": f"Couldn't list the tenant's users: {e}"})
             if path == "/api/schedule/results":
                 q = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1:] or [""])[0].split("&") if "=" in x)
                 return self._send(200, scheduled_results(q.get("run"), int(q.get("since") or 0)))

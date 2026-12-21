@@ -303,6 +303,34 @@ def test_user_password():
     return K.kc_get(PW_KEY)
 
 
+def tenant_users(t, limit=2000):
+    """The tenant's own users, for choosing whose name the demo traffic carries: ZIdentity first, then the ZIA user
+    list, without duplicates and without Zscaler's own admin accounts. Read-only.
+    -> ([{email, name, department, source}], [why a source couldn't be read])."""
+    seen, problems = {}, []
+    for res, method, kw, source in (("zid.users", "list_users", {"query_params": {"limit": 1000}}, "ZIdentity"),
+                                    ("user_management", "list_users", {"query_params": {"page_size": 10000}}, "ZIA")):
+        try:
+            rows = items(t.call(res, method, **kw))
+        except Exception as e:
+            K.vlog(f"{res}: {e}")
+            denied = re.search(r"\b(401|403)\b|forbidden|not authori|permission|scope", str(e), re.I)
+            problems.append(f"{source}: " + ("the API client isn't allowed to list users" if denied else str(e)[:160]))
+            continue
+        for u in rows:
+            email = next((str(g(u, k)).strip().lower() for k in ("primary_email", "email", "login_name")
+                          if "@" in str(g(u, k) or "")), "")
+            # Zscaler staff accounts aren't the tenant's users; users ZIdentity hosts (<vanity>.zslogin.net) are
+            if not email or re.search(r"(^|\.)zscaler\.(com|net)$", email.split("@", 1)[1]) or email in seen:
+                continue
+            dept = g(u, "department")
+            seen[email] = {"email": email, "name": str(g(u, "display_name") or g(u, "name") or "")[:80],
+                           "department": str((g(dept, "name") if isinstance(dept, dict) else dept) or "")[:60],
+                           "source": source}
+    out = sorted(seen.values(), key=lambda x: x["email"])
+    return out[:limit], problems
+
+
 def tenant_domain(t):
     """The email domain this tenant's users use (not Zscaler's own admin domains)."""
     from collections import Counter
